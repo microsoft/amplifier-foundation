@@ -11,6 +11,7 @@ on disk or how directories are structured.
 
 from __future__ import annotations
 
+import io
 import json
 import shutil
 from collections.abc import Iterator
@@ -18,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .jsonl import _private_windows
+from .jsonl import _open_binary, _private_windows
 
 # ---------------------------------------------------------------------------
 # Filename constants
@@ -47,7 +48,7 @@ def read_jsonl(path: Path) -> Iterator[dict[str, Any]]:
     Yields:
         Parsed dict objects, one per valid JSON line.
     """
-    with path.open(encoding="utf-8") as fh:
+    with _open_binary(path) as binary, io.TextIOWrapper(binary, encoding="utf-8") as fh:
         for line in fh:
             stripped = line.strip()
             if not stripped:
@@ -110,7 +111,7 @@ def load_transcript_with_lines(session_dir: Path) -> list[dict[str, Any]]:
     """
     entries: list[dict[str, Any]] = []
     path = session_dir / TRANSCRIPT_FILENAME
-    with path.open(encoding="utf-8") as fh:
+    with _open_binary(path) as binary, io.TextIOWrapper(binary, encoding="utf-8") as fh:
         for line_num, line in enumerate(fh, start=1):
             stripped = line.strip()
             if not stripped:

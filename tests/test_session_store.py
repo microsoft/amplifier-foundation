@@ -331,6 +331,9 @@ class TestWriteTranscript:
         from contextlib import contextmanager
         from types import SimpleNamespace
         from amplifier_foundation.session import _windows_history as backend, store, jsonl
+        from amplifier_foundation.io import _windows_files as ordinary
+
+        monkeypatch.setattr(ordinary, "open_binary", lambda path: path.open("rb"))
 
         primary = tmp_path / "transcript.jsonl"
         pending = tmp_path / "transcript.jsonl.append-pending"
