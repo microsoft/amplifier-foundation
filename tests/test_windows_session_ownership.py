@@ -2188,6 +2188,20 @@ def test_builtin_sharing_boundary_oracles_reject_portable_faults(tmp_path, fault
             _assert_builtin_reader_sharing_boundary(store, "rb", "metadata.json")
 
 
+def _pre_pr_io_fixture():
+    """Load the checked-in baseline once; never use Git/network in native tests."""
+    import importlib.util
+
+    name = "_foundation_windows_pre_pr_io_99fdb524"
+    if name not in sys.modules:
+        path = Path(__file__).parent / "fixtures" / "windows_pre_pr_io_99fdb524.py"
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
+
+
 def _assert_pre_pr_atomic_writer():
     """Pin the exact writer from 99fdb524037fb998b9c36355315e66a3052b662f.
 
@@ -2197,7 +2211,7 @@ def _assert_pre_pr_atomic_writer():
     """
     import hashlib
     import inspect
-    from amplifier_foundation.io.files import _write_atomic
+    _write_atomic = _pre_pr_io_fixture()._write_atomic
 
     assert hashlib.sha256(inspect.getsource(_write_atomic).encode("utf-8")).hexdigest() == (
         "8f3db6888995faca5f77e9e31738e6c5a0ec33185790e089e56053efb6af7cf9"
@@ -2207,6 +2221,8 @@ def _assert_pre_pr_atomic_writer():
 
 def test_reader_discriminator_uses_exact_pre_pr_atomic_writer():
     assert callable(_assert_pre_pr_atomic_writer())
+    backup, generator = _assert_pre_pr_generator_chain()
+    assert callable(backup) and callable(generator)
 
 
 def _reader_publication_attempt(path, mode, expected_before, expected_after, publish):
@@ -2497,8 +2513,8 @@ def _assert_pre_pr_generator_chain():
     """Pin the real legacy generator and backup/atomic chain, not substitutes."""
     import hashlib
     import inspect
-    from amplifier_foundation.io.files import write_with_backup
-    from amplifier_foundation.session.store import read_jsonl
+    baseline = _pre_pr_io_fixture()
+    write_with_backup, read_jsonl = baseline.write_with_backup, baseline.read_jsonl
 
     atomic = _assert_pre_pr_atomic_writer()
     assert write_with_backup.__globals__["_write_atomic"] is atomic
