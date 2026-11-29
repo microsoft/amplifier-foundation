@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -153,9 +154,14 @@ def _write_atomic(
             tmp_file.write(content)
             tmp_file.flush()
 
-        # File is now closed, safe to rename on Windows
-        # Atomic rename (works cross-platform)
-        temp_path.replace(path)
+        # Close the writer before publication. Windows needs native POSIX
+        # replacement as well as delete-sharing readers to keep old snapshots.
+        if os.name == "nt":
+            from ._windows_files import replace_temporary
+
+            replace_temporary(temp_path, path)
+        else:
+            temp_path.replace(path)
 
     except Exception as e:
         # Clean up temp file on failure
