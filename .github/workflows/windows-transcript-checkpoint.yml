@@ -1,0 +1,74 @@
+name: Native Windows transcript checkpoint reproduction
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/windows-transcript-reader-sharing-20261129]
+    paths:
+      - .github/workflows/windows-transcript-checkpoint.yml
+      - scripts/ci_checks/windows_transcript_checkpoint.py
+
+permissions:
+  contents: read
+
+jobs:
+  original-reader:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+      BASELINE_SOURCE: f1b35493ab563932d39b35288eb758871f1d4f59
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: f1b35493ab563932d39b35288eb758871f1d4f59
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a
+      - name: Install the exact unchanged Foundation baseline
+        shell: pwsh
+        run: |
+          if ((git -C baseline rev-parse HEAD) -cne $env:BASELINE_SOURCE) { throw 'Wrong Foundation baseline' }
+          uv venv (Join-Path $env:RUNNER_TEMP 'reader-venv')
+          $python = Join-Path $env:RUNNER_TEMP 'reader-venv/Scripts/python.exe'
+          uv pip install --python $python ./baseline 'amplifier-core==2.0.2'
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline installation failed' }
+          New-Item -ItemType Directory -Path evidence | Out-Null
+          [ordered]@{
+            fixtureSource = (git rev-parse HEAD)
+            foundationSource = (git -C baseline rev-parse HEAD)
+            fixtureSha256 = (Get-FileHash scripts/ci_checks/windows_transcript_checkpoint.py -Algorithm SHA256).Hash.ToLowerInvariant()
+            foundationReaderSha256 = (Get-FileHash baseline/amplifier_foundation/session/jsonl.py -Algorithm SHA256).Hash.ToLowerInvariant()
+            foundationWriterSha256 = (Get-FileHash baseline/amplifier_foundation/io/files.py -Algorithm SHA256).Hash.ToLowerInvariant()
+            os = [System.Environment]::OSVersion.VersionString
+            python = (& $python --version)
+          } | ConvertTo-Json | Set-Content -Encoding utf8 evidence/selection.json
+      - name: Measure held readers and replacement on synthetic history
+        shell: pwsh
+        run: |
+          $python = Join-Path $env:RUNNER_TEMP 'reader-venv/Scripts/python.exe'
+          & $python -B -I scripts/ci_checks/windows_transcript_checkpoint.py --output evidence/baseline.json
+          if ($LASTEXITCODE -ne 0) { throw 'Reproduction or resource cleanup failed' }
+          $result = Get-Content -Raw evidence/baseline.json | ConvertFrom-Json
+          if ($result.platform -ne 'nt' -or $result.temporaryResourcesRemoved -ne $true) { throw 'Native platform/cleanup proof missing' }
+          foreach ($name in @('plain_reader', 'lazy_iterator', 'projector_thread')) {
+            $case = $result.cases.$name
+            if ($case.saved -ne $false -or $case.errno -ne 13 -or $case.winerror -notin @(5, 32) -or $case.afterReaderClosed -ne 'saved') {
+              throw "Expected reader-contention discriminator was not observed: $name"
+            }
+          }
+          $comparison = $result.cases.delete_share_reader
+          if ($comparison.saved -ne $true -or $comparison.heldReaderStillSeesOriginal -ne $true) { throw 'Delete-share snapshot comparator failed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-transcript-checkpoint-reproduction
+          path: evidence
+          if-no-files-found: warn
