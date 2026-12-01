@@ -61,6 +61,11 @@ def _open_binary(path: Path, *, windows_policy: str = "legacy"):
 
         with open_binary(path) as stream:
             yield stream
+    elif os.name == "nt":
+        from ..io._windows_files import open_binary
+
+        with open_binary(path) as stream:
+            yield stream
     else:
         with path.open("rb") as stream:
             yield stream

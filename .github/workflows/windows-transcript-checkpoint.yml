@@ -1,0 +1,120 @@
+name: Native Windows transcript checkpoint reproduction
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/windows-transcript-reader-sharing-20261129]
+    paths:
+      - .github/workflows/windows-transcript-checkpoint.yml
+      - scripts/ci_checks/windows_transcript_checkpoint.py
+      - amplifier_foundation/io/**
+      - amplifier_foundation/session/**
+      - tests/test_windows_legacy_files.py
+      - tests/test_windows_session_ownership.py
+      - tests/fixtures/windows_pre_pr_io_99fdb524.py
+
+permissions:
+  contents: read
+
+jobs:
+  original-and-candidate:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+      BASELINE_SOURCE: f1b35493ab563932d39b35288eb758871f1d4f59
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: f1b35493ab563932d39b35288eb758871f1d4f59
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a
+      - name: Install original and candidate sources into separate environments
+        shell: pwsh
+        run: |
+          if ((git -C baseline rev-parse HEAD) -cne $env:BASELINE_SOURCE) { throw 'Wrong Foundation baseline' }
+          New-Item -ItemType Directory -Path evidence | Out-Null
+          $selection = [ordered]@{
+            fixtureSource = (git rev-parse HEAD)
+            fixtureSha256 = (Get-FileHash scripts/ci_checks/windows_transcript_checkpoint.py -Algorithm SHA256).Hash.ToLowerInvariant()
+            baselineSource = (git -C baseline rev-parse HEAD)
+            candidateSource = (git rev-parse HEAD)
+            os = [System.Environment]::OSVersion.VersionString
+          }
+          foreach ($name in @('baseline', 'candidate')) {
+            uv venv (Join-Path $env:RUNNER_TEMP "$name-venv")
+            if ($LASTEXITCODE -ne 0) { throw "$name environment creation failed" }
+            $python = Join-Path $env:RUNNER_TEMP "$name-venv/Scripts/python.exe"
+            $source = if ($name -eq 'baseline') { './baseline' } else { '.' }
+            uv pip install --python $python $source 'amplifier-core==2.0.2' 'pytest>=9.0.3' 'pytest-asyncio>=1.3.0' 'pytest-timeout>=2.3.0'
+            if ($LASTEXITCODE -ne 0) { throw "$name installation failed" }
+            $selection["${name}Python"] = (& $python --version)
+            uv pip freeze --python $python | Set-Content -Encoding utf8 "evidence/$name-packages.txt"
+          }
+          $selection | ConvertTo-Json | Set-Content -Encoding utf8 evidence/selection.json
+      - name: Measure original and candidate checkpoints on synthetic history
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($name in @('baseline', 'candidate')) {
+            $python = Join-Path $env:RUNNER_TEMP "$name-venv/Scripts/python.exe"
+            & $python -B -I scripts/ci_checks/windows_transcript_checkpoint.py --output "evidence/$name.json"
+            if ($LASTEXITCODE -ne 0) { $failed += $name }
+          }
+          if ($failed.Count) { throw "Reproduction or cleanup failed: $($failed -join ', ')" }
+      - name: Require native behavior, unchanged snapshots, persisted bytes, and cleanup
+        shell: pwsh
+        run: |
+          foreach ($name in @('baseline', 'candidate')) {
+            $result = Get-Content -Raw "evidence/$name.json" | ConvertFrom-Json
+            if ($result.platform -ne 'nt' -or $result.syntheticOnly -ne $true -or $result.temporaryResourcesRemoved -ne $true) { throw "$name platform/cleanup proof missing" }
+            $source = if ($name -eq 'baseline') { 'baseline' } else { '.' }
+            foreach ($module in $result.loadedSources.PSObject.Properties) {
+              $relative = $module.Name.Replace('.', '/') + '.py'
+              $expected = (Get-FileHash (Join-Path $source $relative) -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($module.Value.sha256 -cne $expected) { throw "$name loaded unexpected module bytes: $($module.Name)" }
+              $prefix = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP "$name-venv")) + [IO.Path]::DirectorySeparatorChar
+              if (-not [IO.Path]::GetFullPath($module.Value.path).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw "$name imported outside its installed environment" }
+            }
+            foreach ($caseName in @('plain_reader', 'lazy_iterator', 'projector_thread', 'delete_share_reader', 'legacy_generator')) {
+              $case = $result.cases.$caseName
+              $shouldSave = $name -eq 'candidate' -and $caseName -ne 'plain_reader'
+              if ($case.saved -ne $shouldSave) { throw "$name unexpected checkpoint outcome: $caseName" }
+              if (-not $shouldSave -and ($case.errno -ne 13 -or $case.winerror -notin @(5, 32))) { throw "$name missing native refusal discriminator: $caseName" }
+              foreach ($proof in @('atomicTempClosedBeforePublication', 'reopenedRawMatchesExpected', 'heldReaderStillSeesOriginal', 'afterReaderClosedRawVerified')) {
+                if ($case.$proof -ne $true) { throw "$name missing $proof proof: $caseName" }
+              }
+              if ($case.afterReaderClosed -ne 'saved') { throw "$name did not recover after reader closed: $caseName" }
+            }
+            $flags = $result.cases.delete_share_reader.readerOpenFlags
+            if ($flags.access -ne 'GENERIC_READ' -or $flags.share -ne 7 -or $flags.disposition -ne 'OPEN_EXISTING' -or $flags.attributes -ne 128) { throw "$name delete-share comparator flags changed" }
+            $comparison = $result.moveFileExDeleteShareControl
+            if ($comparison.saved -ne $false -or $comparison.errno -ne 13 -or $comparison.winerror -notin @(5, 32)) { throw "$name missing independent MoveFileEx refusal" }
+            foreach ($proof in @('sourceClosedBeforePublication', 'heldReaderStillSeesOriginal', 'afterReaderClosedRawVerified')) {
+              if ($comparison.$proof -ne $true) { throw "$name missing independent control $proof" }
+            }
+            if ($name -eq 'candidate') {
+              if ($result.cases.lazy_iterator.readerResult -ne 'ValueError' -or $result.cases.projector_thread.readerResult.Count -ne 1 -or $result.cases.projector_thread.readerResult[0] -ne 'ValueError' -or $result.cases.legacy_generator.readerResult -ne 'StopIteration') { throw 'Candidate snapshot/stale-index semantics changed' }
+            }
+          }
+      - name: Run native candidate sharing and existing ownership regressions
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $python = Join-Path $env:RUNNER_TEMP 'candidate-venv/Scripts/python.exe'
+          & $python -B -I -m pytest tests/test_windows_legacy_files.py tests/test_windows_session_ownership.py -q --junitxml=evidence/candidate-native-tests.xml
+          if ($LASTEXITCODE -ne 0) { throw 'Native candidate regressions failed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-transcript-checkpoint-reproduction
+          path: evidence
+          if-no-files-found: warn

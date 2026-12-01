@@ -15,6 +15,10 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 
+from ..io._windows_files import (
+    FILE_RENAME_INFO, IO_STATUS_BLOCK, _IO_STATUS_VALUE, replace_sibling,
+)
+
 # Fixed-width Windows types (including when ABI layout is tested on POSIX).
 DWORD = C.c_uint32
 WORD = C.c_uint16
@@ -34,21 +38,6 @@ class OVERLAPPED(C.Structure):
 
 class SECURITY_ATTRIBUTES(C.Structure):
     _fields_ = [("nLength", DWORD), ("lpSecurityDescriptor", PVOID), ("bInheritHandle", BOOL)]
-
-
-class FILE_RENAME_INFO(C.Structure):
-    # FileRenameInfoEx uses the DWORD Flags arm of the initial union, not BOOL.
-    # WCHAR is always UTF-16, even on a POSIX host testing this ABI layout.
-    _fields_ = [("Flags", DWORD), ("RootDirectory", HANDLE),
-                ("FileNameLength", DWORD), ("FileName", WORD * 1)]
-
-
-class _IO_STATUS_VALUE(C.Union):
-    _fields_ = [("Status", C.c_int32), ("Pointer", PVOID)]
-
-
-class IO_STATUS_BLOCK(C.Structure):
-    _fields_ = [("Result", _IO_STATUS_VALUE), ("Information", C.c_size_t)]
 
 
 class FILETIME(C.Structure):
@@ -365,22 +354,7 @@ class _API:
         actual_parent = PureWindowsPath(source.value.removeprefix("\\\\?\\")).parent
         if str(actual_parent).casefold() != str(path.parent).casefold():
             raise SharedStateError("private replacement must remain in its pinned source directory")
-        encoded = path.name.encode("utf-16-le")
-        buffer = C.create_string_buffer(C.sizeof(FILE_RENAME_INFO) + len(encoded))
-        info = FILE_RENAME_INFO.from_buffer(buffer)
-        info.Flags = 3  # FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS
-        info.FileNameLength = len(encoded)  # Bytes, excluding any NUL terminator.
-        C.memmove(C.addressof(buffer) + FILE_RENAME_INFO.FileName.offset, encoded, len(encoded))
-        result = IO_STATUS_BLOCK()
-        status = C.c_int32(self.NtSetInformationFile(
-            handle, C.byref(result), buffer, len(buffer), 65,  # FileRenameInformationEx, NOT Win32 class 22.
-        )).value
-        if status < 0:
-            raise C.WinError(self.RtlNtStatusToDosError(status))
-        # All source handles are synchronous (no FILE_FLAG_OVERLAPPED). Never
-        # acknowledge an unexpected pending operation or replay an unknown effect.
-        if status == 0x103:  # STATUS_PENDING
-            raise OSError("unexpected pending private rename on a synchronous handle")
+        replace_sibling(self, handle, path.name)
 
 
 class _PinnedDirectories:

@@ -733,6 +733,7 @@ def test_windows_legacy_default_never_enters_private_backend(tmp_path, monkeypat
     from amplifier_foundation.session import fork_session
     from amplifier_foundation.session.store import write_transcript, write_metadata
     from amplifier_foundation.session.metadata import SessionMetadataStore
+    from amplifier_foundation.io import _windows_files as ordinary
 
     class WindowsOS:
         name = "nt"
@@ -741,6 +742,8 @@ def test_windows_legacy_default_never_enters_private_backend(tmp_path, monkeypat
             return getattr(os, key)
 
     monkeypatch.setattr(jsonl, "os", WindowsOS())
+    # This policy model runs on POSIX too; real sharing is tested natively.
+    monkeypatch.setattr(ordinary, "open_binary", lambda path: path.open("rb"))
     monkeypatch.setattr(backend, "_API", lambda: pytest.fail("default entered native backend"))
     directory = tmp_path / "ordinary"
     directory.mkdir()
@@ -844,6 +847,7 @@ def test_windows_index_policies_are_isolated_across_threads_and_lazy_lifetimes(t
     from amplifier_foundation.session import jsonl, _windows_history as backend
     from amplifier_foundation.session import _windows_ownership as win
     from amplifier_foundation.session.shared_state import SharedStateError
+    from amplifier_foundation.io import _windows_files as ordinary
 
     class WindowsOS:
         name = "nt"
@@ -861,6 +865,7 @@ def test_windows_index_policies_are_isolated_across_threads_and_lazy_lifetimes(t
             yield stream
 
     monkeypatch.setattr(jsonl, "os", WindowsOS())
+    monkeypatch.setattr(ordinary, "open_binary", lambda path: path.open("rb"))
     monkeypatch.setattr(win, "_absolute", lambda path: path)
     monkeypatch.setattr(backend, "stamp", jsonl._posix_stamp)
     monkeypatch.setattr(backend, "open_binary", opened)
