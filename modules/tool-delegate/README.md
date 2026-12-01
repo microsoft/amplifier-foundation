@@ -354,6 +354,34 @@ assertion would silently clear exactly the shadowed sessions the field exists
 to catch. The field is purely additive: no existing key's name, type, or value
 changed, and consumers that ignore it are unaffected.
 
+## Cooperative execution suspension
+
+The existing child host may register `session.suspension.capture(error, record)`.
+It recognizes only a child execution whose native checkpoint and owned teardown
+are confirmed, returning a native tool-suspension exception. Ordinary failures
+and cancellation retain their existing paths; cancellation is never captured.
+The tool owns the delegation's completion contract, not child storage.
+
+The continuation is JSON with `version: 1`, `kind: "delegate"`, an opaque
+host-owned `child` reference and `delegation`. The delegation record retains
+`version: 1`, `engine: "tool-delegate"`, original parent/child/session-call IDs,
+parallel group, agent, requested call budget, provider routing and remaining
+active deadline. It contains no instruction to dispatch again.
+
+`resume_execution(continuation)` runs under the original parent and tool-call
+identity and awaits `session.execution_resume(continuation)`. The host validates
+the same child, history, mounted graph, current writer and Stop authority, and
+claims the native checkpoint before dispatch. The tool applies its existing
+completion event, return contract and budget reporting to the result. Missing
+support, changed identity or an exhausted deadline refuses continuation without
+calling `execute` or creating a replacement child.
+
+`cancel_execution(continuation)` uses the same identity and awaits the existing
+host's `session.cancel(session_id=child_session_id)`. `True` means the exact
+saved child execution is invalidated and its owned teardown is confirmed; an
+admitted cancellation request alone is not that acknowledgement. Cancellation
+does not undo completed external effects.
+
 ## Note
 
 This module is recommended over `tool-task` for new development due to its enhanced context control and bug fixes.
