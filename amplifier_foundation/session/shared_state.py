@@ -33,6 +33,7 @@ except ImportError:  # pragma: no cover - non-POSIX platform
 
 _VERSION = 1
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
+_CHILD_ID_RE = re.compile(r"[0-9a-f]{16}-[0-9a-f]{16}_[a-z0-9]+(?:-[a-z0-9]+)*")
 _MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024
 _PROCESS_LOCKS: set[str] = set()
 _PROCESS_LOCKS_GUARD = threading.RLock()
@@ -138,9 +139,16 @@ def _retained_workspace(workspace: object) -> Path:
     return path
 
 
+def _valid_session_id(value: object) -> bool:
+    # Keep root/transfer IDs unchanged; Foundation's own traceable child ID
+    # adds exactly one underscore between the spans and sanitized agent name.
+    return (isinstance(value, str) and len(value) <= 128
+            and bool(_ID_RE.fullmatch(value) or _CHILD_ID_RE.fullmatch(value)))
+
+
 def _session_id(session_id: str) -> str:
-    if not isinstance(session_id, str) or not _ID_RE.fullmatch(session_id):
-        raise ValueError("session_id must be 1-128 ASCII letters, digits, or hyphens")
+    if not _valid_session_id(session_id):
+        raise ValueError("session_id must be a bounded root or traceable child identifier")
     if os.name == "nt":
         from ._windows_ownership import validate_session_id
 
@@ -790,7 +798,7 @@ class SharedSessionStore:
             if exc.errno == errno.ENOENT:
                 return []
             raise
-        return sorted(entry.name for entry in entries if entry.is_dir() and _ID_RE.fullmatch(entry.name) and (entry / "checkpoint.json").is_file())
+        return sorted(entry.name for entry in entries if entry.is_dir() and _valid_session_id(entry.name) and (entry / "checkpoint.json").is_file())
 
 
 class HeldSession:

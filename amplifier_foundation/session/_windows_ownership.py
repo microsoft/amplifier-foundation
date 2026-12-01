@@ -518,7 +518,7 @@ def stamp(path: Path, *, root: Path):
 
 def list_ids(directory: Path, *, root: Path) -> list[str]:
     """Enumerate only pinned private state, validating every returned checkpoint."""
-    from .shared_state import _ID_RE
+    from .shared_state import _valid_session_id
 
     directory = _absolute(directory)
     api = _API()
@@ -527,7 +527,7 @@ def list_ids(directory: Path, *, root: Path) -> list[str]:
             return []
         result = []
         for entry in directory.iterdir():
-            if _ID_RE.fullmatch(entry.name):
+            if _valid_session_id(entry.name):
                 validate_session_id(entry.name)
                 if stamp(entry / "checkpoint.json", root=root) is not None:
                     result.append(entry.name)
