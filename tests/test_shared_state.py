@@ -59,6 +59,32 @@ def test_public_shape_and_paths_do_not_create_state(tmp_path: Path) -> None:
 
 
 @requires_posix
+def test_generated_child_identity_uses_the_same_native_writer_and_reopens_exactly(tmp_path: Path) -> None:
+    from amplifier_foundation.tracing import generate_sub_session_id
+    identity = generate_sub_session_id("foundation:worker", parent_session_id="original-parent")
+    store = _store(tmp_path, identity)
+    restored = SharedSessionStore.from_identity(store.identity(), root=store.root)
+    assert restored.session_id == identity and restored.checkpoint_path == store.checkpoint_path
+    held = store.acquire(app="original-child")
+    try:
+        with pytest.raises(SessionBusyError):
+            restored.acquire(app="competing-child")
+        held.write([], bundle="child")
+        assert SharedSessionStore.list_ids(store.workspace, root=store.root) == [identity]
+    finally:
+        held.release()
+    restored.acquire(app="resumed-child").release()
+
+
+@pytest.mark.parametrize("identity", ["other_child", "0" * 16 + "-" + "1" * 16 + "_",
+    "0" * 16 + "-" + "1" * 16 + "_../worker", "0" * 16 + "-" + "1" * 16 + "_worker_2",
+    "0" * 16 + "-" + "1" * 16 + "_worker-", "0" * 16 + "-" + "1" * 16 + "_" + "a" * 95])
+def test_child_writer_does_not_accept_arbitrary_underscores_or_unbounded_names(tmp_path, identity):
+    with pytest.raises(ValueError):
+        _store(tmp_path, identity)
+
+
+@requires_posix
 def test_write_read_and_release_do_not_change_checkpoint(tmp_path: Path) -> None:
     store = _store(tmp_path)
     held = store.acquire(app="test-host", version="1", service="fixture")
