@@ -10,11 +10,13 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import Literal
 
 from amplifier_foundation.exceptions import BundleNotFoundError
 from amplifier_foundation.paths.resolution import ResolvedSource
 
-SOURCE_RESOLUTION_POLICY_VERSION = 1
+SOURCE_RESOLUTION_POLICY_VERSION = 2
+SourcePurpose = Literal["source", "package"]
 
 
 class SourceResolutionDenied(BundleNotFoundError):
@@ -31,11 +33,14 @@ _admission: ContextVar[SourceAdmission | None] = ContextVar(
 def source_resolution_policy(admit: SourceAdmission) -> Iterator[None]:
     """Require admission before every SimpleSourceResolver handler.
 
-    admit(uri, *, base_path) must synchronously verify its host-owned binding
+    admit(uri, *, base_path, purpose) must synchronously verify its host-owned binding
     and return an existing absolute ResolvedSource, or raise
     SourceResolutionDenied. Returning None never enables fallback. The host is
     responsible for closure membership, file digests and requested/effective
     provenance; Foundation checks existence and canonical path containment.
+    "source" admits content/metadata reads; "package" additionally admits an
+    executable module or needed bundle-root package. Package admission is required
+    even when activation reuses an installed package or skips dependency installs.
 
     Context follows asyncio child tasks, including internally created registry
     and activator resolvers. New processes/threads require their own scope.
@@ -55,12 +60,16 @@ def source_resolution_policy(admit: SourceAdmission) -> Iterator[None]:
         _admission.reset(token)
 
 
-def admitted_source(uri: str, *, base_path: Path) -> ResolvedSource | None:
+def admitted_source(
+    uri: str, *, base_path: Path, purpose: SourcePurpose = "source"
+) -> ResolvedSource | None:
     """Return None only when no host policy is installed."""
+    if purpose not in {"source", "package"}:
+        raise ValueError("Unknown source admission purpose")
     admit = _admission.get()
     if admit is None:
         return None
-    result = admit(uri, base_path=base_path)
+    result = admit(uri, base_path=base_path, purpose=purpose)
     if not isinstance(result, ResolvedSource):
         raise SourceResolutionDenied(
             "Source admission did not return a prepared source"
@@ -79,10 +88,14 @@ def admitted_source(uri: str, *, base_path: Path) -> ResolvedSource | None:
     return ResolvedSource(active_path=active, source_root=root)
 
 
-def check_prepared_source(path: Path, *, source_hint: str | None = None) -> None:
+def check_prepared_source(
+    path: Path, *, source_hint: str | None = None, purpose: SourcePurpose = "source"
+) -> None:
     """Admit cached paths without activating or resolving through handlers."""
     result = admitted_source(
-        source_hint if source_hint is not None else str(path), base_path=path.parent
+        source_hint if source_hint is not None else str(path),
+        base_path=path.parent,
+        purpose=purpose,
     )
     if result is not None and result.active_path != path.resolve(strict=True):
         raise SourceResolutionDenied(

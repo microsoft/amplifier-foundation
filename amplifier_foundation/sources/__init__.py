@@ -6,6 +6,7 @@ from .http import HttpSourceHandler
 from .protocol import SourceResolverProtocol
 from .policy import (
     SOURCE_RESOLUTION_POLICY_VERSION,
+    SourcePurpose,
     SourceResolutionDenied,
     source_resolution_policy,
 )
@@ -14,6 +15,7 @@ from .zip import ZipSourceHandler
 
 __all__ = [
     "SOURCE_RESOLUTION_POLICY_VERSION",
+    "SourcePurpose",
     "SourceResolutionDenied",
     "source_resolution_policy",
     "SourceResolverProtocol",

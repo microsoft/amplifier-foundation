@@ -9,6 +9,7 @@ from typing import Protocol
 
 from amplifier_foundation.paths.resolution import ParsedURI
 from amplifier_foundation.paths.resolution import ResolvedSource
+from .policy import SourcePurpose
 
 
 @dataclass
@@ -89,7 +90,9 @@ class SourceResolverProtocol(Protocol):
     Apps may extend with additional source types or caching strategies.
     """
 
-    async def resolve(self, uri: str) -> ResolvedSource:
+    async def resolve(
+        self, uri: str, *, purpose: SourcePurpose = "source"
+    ) -> ResolvedSource:
         """Resolve a URI to local paths.
 
         For remote sources (git, http), downloads to cache and returns
@@ -99,6 +102,8 @@ class SourceResolverProtocol(Protocol):
 
         Args:
             uri: URI string (git+https://..., file://..., /path, ./path, name).
+            purpose: "source" for content or "package" for executable code.
+                An active host policy decides admission for that purpose.
 
         Returns:
             ResolvedSource with active_path and source_root.

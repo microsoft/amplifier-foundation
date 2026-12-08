@@ -78,6 +78,20 @@ inventory helpers do not. Existing `spawn_utils.is_glob_pattern` imports work.
 | `SimpleCache` | `cache/simple.py` | In-memory cache |
 | `DiskCache` | `cache/disk.py` | Persistent disk cache |
 
+## Prepared Source Admission
+
+`amplifier_foundation.sources` exports `SOURCE_RESOLUTION_POLICY_VERSION` (2),
+`SourcePurpose`, `SourceResolutionDenied`, and `source_resolution_policy`.
+The context callback is `admit(uri, *, base_path, purpose)`; it returns an existing
+`ResolvedSource` or refuses. `purpose="source"` admits content/metadata reads;
+`purpose="package"` also requires the host's executable package approval.
+`SimpleSourceResolver.resolve(uri, *, purpose="source")` forwards that purpose.
+Module activation and prepared-module reuse request package admission even when
+dependency installation is disabled or the distribution is already installed.
+See [source admission](source-admission.md) and the canonical
+[`sources/policy.py`](../amplifier_foundation/sources/policy.py) docstrings for
+scope propagation, path checks and the independent dependency policy.
+
 ## Mentions
 
 | Export | Source | Purpose |
