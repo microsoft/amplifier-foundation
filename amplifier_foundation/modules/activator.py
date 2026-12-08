@@ -30,7 +30,11 @@ from amplifier_foundation.modules.install_policy import (
 )
 from amplifier_foundation.paths.resolution import get_amplifier_home, parse_uri
 from amplifier_foundation.sources.resolver import SimpleSourceResolver
-from amplifier_foundation.sources.policy import check_prepared_source, source_resolution_restricted
+from amplifier_foundation.sources.policy import (
+    admitted_source,
+    check_prepared_source,
+    source_resolution_restricted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +85,11 @@ class BundlePackageInstallError(BundleError):
 
 
 def bundle_root_declares_module(
-    bundle_path: Path, module_sources: Iterable[str], *, cache_dir: Path | None = None
+    bundle_path: Path,
+    module_sources: Iterable[str],
+    *,
+    cache_dir: Path | None = None,
+    _admitted_module_paths: tuple[Path, ...] | None = None,
 ) -> bool:
     """Does at least one declared module ``source`` resolve INSIDE ``bundle_path``?
 
@@ -95,7 +103,11 @@ def bundle_root_declares_module(
     cannot install (``requires-python`` above the running interpreter) every session
     on the machine fails at bundle preparation.
 
-    Two source shapes count as "inside":
+    Under an active source policy, the host-admitted effective path determines
+    containment for every source, including Git. Immutable source layouts need
+    not use a Git cache directory. This read-only check does not call a handler.
+
+    Without a policy, two source shapes count as "inside":
 
     * Local paths. Relative ``./`` and ``../`` sources are rewritten to absolute
       paths at load time (``_dataclass._resolve_relative_sources``), so a plain
@@ -114,6 +126,18 @@ def bundle_root_declares_module(
     try:
         root = bundle_path.resolve()
     except OSError:
+        return False
+    if source_resolution_restricted():
+        if _admitted_module_paths is not None:
+            # Only Bundle.prepare supplies this local census from the same
+            # policy scope. No activation result or later preparation reuses it.
+            return any(path.is_relative_to(root) for path in _admitted_module_paths)
+        for source in module_sources:
+            if not isinstance(source, str) or not source:
+                continue
+            admitted = admitted_source(source, base_path=root, purpose="source")
+            if admitted is not None and admitted.active_path.is_relative_to(root):
+                return True
         return False
     git_handler = None
     shared_url = None
@@ -270,14 +294,14 @@ class ModuleActivator:
         # Skip if already activated this session
         cache_key = f"{module_name}:{source_uri}"
         if cache_key in self._activated:
-            resolved = await self._resolver.resolve(source_uri)
+            resolved = await self._resolver.resolve(source_uri, purpose="package")
             return resolved.active_path
 
         if progress_callback:
             progress_callback("activating", module_name)
 
         # Download module source
-        resolved = await self._resolver.resolve(source_uri)
+        resolved = await self._resolver.resolve(source_uri, purpose="package")
         module_path = resolved.active_path
 
         # Install dependencies if requested
@@ -366,6 +390,7 @@ class ModuleActivator:
         progress_callback: Callable[[str, str], None] | None = None,
         *,
         module_sources: Iterable[str] | None = None,
+        _admitted_module_paths: tuple[Path, ...] | None = None,
     ) -> None:
         """Install a bundle's own Python package to enable internal imports.
 
@@ -400,7 +425,7 @@ class ModuleActivator:
         if not bundle_path or not bundle_path.exists():
             return
 
-        check_prepared_source(bundle_path)
+        check_prepared_source(bundle_path, purpose="source")
         pyproject = bundle_path / "pyproject.toml"
         if not pyproject.exists():
             logger.debug(
@@ -436,13 +461,20 @@ class ModuleActivator:
         # that ships a skills-only behavior has a [project] table for the
         # application. Only install when a declared module actually lives here.
         if module_sources is not None and not bundle_root_declares_module(
-            bundle_path, module_sources, cache_dir=self.cache_dir
+            bundle_path, module_sources, cache_dir=self.cache_dir,
+            _admitted_module_paths=_admitted_module_paths,
         ):
             logger.info(
                 f"Skipping root package install for bundle at {bundle_path}: none of the "
                 f"bundle's declared modules resolve inside it, so its pyproject describes "
                 f"an application, not a module dependency."
             )
+            return
+
+        # Content admission alone cannot authorize importing this root package.
+        # Do this before any installed-distribution shortcut as well as installs.
+        check_prepared_source(bundle_path, purpose="package")
+        if source_resolution_restricted() and not self.install_deps:
             return
 
         # Skip packages that are already installed in the current environment.

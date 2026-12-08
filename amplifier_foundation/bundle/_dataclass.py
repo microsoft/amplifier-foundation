@@ -30,6 +30,7 @@ from amplifier_foundation.configurator._types import (
 from amplifier_foundation.dicts.merge import deep_merge, merge_module_lists
 from amplifier_foundation.exceptions import BundleValidationError
 from amplifier_foundation.paths.construction import construct_context_path
+from amplifier_foundation.sources.policy import admitted_source, source_resolution_restricted
 
 logger = logging.getLogger(__name__)
 
@@ -533,12 +534,27 @@ class Bundle:
         # modules resolves inside it. A root pyproject alone is not a reason -- for
         # an application repo shipping a skills-only behavior it would install the
         # application into this environment, and fail every session when it can't.
-        if install_deps:
+        # An immutable host still needs executable package admission when no
+        # installation is requested. The activator separates that check from
+        # dependency preparation; content-only roots remain source-only.
+        if install_deps or source_resolution_restricted():
             declared_sources = [
                 m["source"]
                 for m in [*modules_to_activate, *provider_sources]
                 if isinstance(m.get("source"), str)
             ]
+            admitted_module_paths = None
+            if source_resolution_restricted():
+                # Classify exact module paths once for this root-package loop,
+                # not once per root. Actual activation still admits packages
+                # afresh; these source reads never authorize executable use.
+                admitted_module_paths = tuple(
+                    admitted.active_path
+                    for source in dict.fromkeys(declared_sources)
+                    if source and (admitted := admitted_source(
+                        source, base_path=activator._resolver.base_path, purpose="source"
+                    )) is not None
+                )
             # This bundle's own package: a failure here is a failure of the bundle
             # being prepared, so it propagates (attributed to this root).
             if self.base_path:
@@ -546,6 +562,7 @@ class Bundle:
                     self.base_path,
                     progress_callback=progress_callback,
                     module_sources=declared_sources,
+                    _admitted_module_paths=admitted_module_paths,
                 )
             # Included bundles' packages. Honor `strict` exactly as module
             # activation does: strict raises; otherwise the include's package is
@@ -559,6 +576,7 @@ class Bundle:
                         bundle_path,
                         progress_callback=progress_callback,
                         module_sources=declared_sources,
+                        _admitted_module_paths=admitted_module_paths,
                     )
                 except BundlePackageInstallError as exc:
                     if strict:

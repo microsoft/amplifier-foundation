@@ -13,7 +13,7 @@ from .file import FileSourceHandler
 from .git import GitSourceHandler
 from .http import HttpSourceHandler
 from .protocol import SourceHandlerProtocol
-from .policy import admitted_source
+from .policy import SourcePurpose, admitted_source
 from .zip import ZipSourceHandler
 
 
@@ -61,11 +61,15 @@ class SimpleSourceResolver:
         """
         self._handlers.insert(0, handler)  # Custom handlers take priority
 
-    async def resolve(self, uri: str) -> ResolvedSource:
+    async def resolve(
+        self, uri: str, *, purpose: SourcePurpose = "source"
+    ) -> ResolvedSource:
         """Resolve a URI to local paths.
 
         Args:
             uri: URI string.
+            purpose: Content/metadata read ("source") or executable package
+                activation ("package"); forwarded to the active host policy.
 
         Returns:
             ResolvedSource with active_path and source_root.
@@ -73,7 +77,7 @@ class SimpleSourceResolver:
         Raises:
             BundleNotFoundError: If no handler can resolve the URI.
         """
-        admitted = admitted_source(uri, base_path=self.base_path)
+        admitted = admitted_source(uri, base_path=self.base_path, purpose=purpose)
         if admitted is not None:
             return admitted
         parsed = parse_uri(uri)

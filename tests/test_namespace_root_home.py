@@ -87,7 +87,8 @@ async def test_admitted_source_keeps_declared_resource_root(tmp_path, monkeypatc
     home=tmp_path/"z-home";home.mkdir();monkeypatch.setenv("HOME",str(home));monkeypatch.setenv("USERPROFILE",str(home))
     uri={"file":path.as_uri(),"git":"git+https://example.test/library@main#subdirectory=behaviors/skills.yaml",
          "zip":"zip+https://example.test/library.zip#subdirectory=behaviors/skills.yaml"}[source_kind]
-    def admit(requested, *, base_path):
+    def admit(requested, *, base_path, purpose):
+        assert purpose == "source"
         if requested != uri: raise SourceResolutionDenied("unqualified fixture")
         return ResolvedSource(active_path=path, source_root=root)
     registry=BundleRegistry(home=home/"registry",persist=False,read_persisted=False)
