@@ -2332,7 +2332,14 @@ class DelegateTool:
             # Build session metadata for child session.
             # agent_name is always included; tool_call_id and parallel_group_id
             # are only included when present so callers can test for key presence.
-            session_metadata: dict[str, Any] = {"agent_name": agent_name}
+            # Context is embedded in instruction, not passed as parent_messages.
+            # Report actual filtered transfer, never a model-supplied flag or
+            # requested depth. This is not an authority grant: the host derives
+            # policy from the real parent and persists this witness for resume.
+            session_metadata: dict[str, Any] = {
+                "agent_name": agent_name,
+                "context_inherited": bool(parent_messages),
+            }
             if tool_call_id:
                 session_metadata["tool_call_id"] = tool_call_id
             if parallel_group_id:
@@ -2346,7 +2353,7 @@ class DelegateTool:
             #
             # Kwargs forwarded to PreparedBundle.spawn():
             #   instruction, parent_session, sub_session_id (as session_id),
-            #   orchestrator_config, parent_messages, provider_preferences,
+            #   orchestrator_config, provider_preferences,
             #   self_delegation_depth
             #
             # Kwargs handled by the app-layer spawn capability:
@@ -2354,6 +2361,7 @@ class DelegateTool:
             #   agent_configs: Used by the app to find agent configuration
             #   tool_inheritance: App-layer policy for tool filtering
             #   hook_inheritance: App-layer policy for hook filtering
+            #   session_metadata: Child identity and actual context-transfer witness
             #
             # See session_spawner.py in amplifier-app-cli for the reference
             # app-layer implementation that handles all kwargs.

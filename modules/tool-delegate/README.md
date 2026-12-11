@@ -22,6 +22,21 @@ Control context inheritance with two orthogonal parameters:
   - `agents` - Includes delegate/task tool results
   - `full` - Includes ALL tool results
 
+#### Host context-transfer witness
+
+The existing `session.spawn` capability receives
+`session_metadata["context_inherited"]` as a boolean computed by the delegate
+from the actual filtered parent messages embedded in the child instruction.
+It is `false` for clean, disabled, unavailable or filtered-empty context, even
+when the caller requested `recent` or `all`. This is not a model input or an
+authorization grant. Hosts must derive any inherited policy from the real parent,
+not generic caller metadata or instruction text, and enforce it before child
+execution. The instruction remains the sole copy of transferred history.
+
+Hosts retaining child sessions must persist the witness and use that saved value
+on resume. The delegate does not recompute it from new resume options; a child's
+own restored history is not evidence of fresh parent-context transfer.
+
 ### Session Resume
 
 Resume sessions using the full `session_id` returned by previous delegate calls:
