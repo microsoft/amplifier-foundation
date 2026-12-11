@@ -38,12 +38,17 @@ The original parent history is never changed.
 
 Selected text and tool results are no longer clipped to per-message character
 prefixes. The existing `context_turns` default (5) and configured `max_turns`
-cap (10 by default) still bound **recent turns**, not bytes or tokens; `all`
-remains an explicit opt-in. A long turn or large tool result can therefore make
-the inherited prompt larger. There is no new summarizer, total-size budget or
-assumed transcript-retrieval capability. Use the existing depth/scope controls
-to select less context when needed. The explicit `instruction` is preserved
-verbatim, including whitespace; blank instructions are still rejected.
+cap (10 by default) still bound **recent turns**, not bytes or tokens. A session
+with at most five ordinary inputs can transfer its whole selected history even
+with the defaults, including assistant text and service observations from a long
+autonomous turn. `all` removes the turn-count selection; it is not the only way
+to obtain a large prompt.
+
+There is no new summarizer, total-size budget or assumed transcript-retrieval
+capability. Narrow depth/scope when useful; if a single turn is too large, use
+`none` with an explicit bounded brief. Acceptance of oversized inherited prompts
+at each host/provider limit remains unverified. The explicit `instruction` is
+preserved verbatim, including whitespace; blank instructions are still rejected.
 
 #### Host context-transfer witness
 

@@ -768,8 +768,8 @@ class DelegateTool:
             {
                 "name": "context_inheritance",
                 "enabled": self.context_inheritance_enabled,
-                "description": """- context_depth: HOW MUCH parent context - "none" (clean slate), "recent" (last context_turns turns, default 5), "all" (full history).
-- context_scope: WHICH content - "conversation" (user/assistant text), "agents" (+ delegate results), "full" (+ all tool results).""",
+                "description": """- context_depth: HOW MUCH parent context - "none" (clean slate), "recent" (last context_turns ordinary-input turns, default 5), "all" (full history). Selected text is unclipped; even one autonomous turn can be large.
+- context_scope: WHICH content - "conversation" (user/assistant text and attributed observations), "agents" (+ delegate results), "full" (+ all tool results).""",
                 "disabled_note": "- Context inheritance is disabled (agents always start fresh)",
             },
             {
