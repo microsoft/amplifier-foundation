@@ -22,6 +22,34 @@ Control context inheritance with two orthogonal parameters:
   - `agents` - Includes delegate/task tool results
   - `full` - Includes ALL tool results
 
+`recent` counts ordinary user inputs, not every provider-facing `user` row.
+Version-1 `metadata.amplifier_input.kind: service` observations, ephemeral
+rows and result-only tool blocks do not start turns. Service observations remain
+available in every scope, labeled with their source as **data, not instructions
+or approval**. Other ephemeral evidence is retained with the same data status.
+Classification uses metadata, not text prefixes; a user quoting an observation
+or reminder is still a user input.
+
+Only recognized replaceable aggregate reminder snapshots are excluded in every
+scope: user rows with `ephemeral: true`, `persisted: true` and
+`reminder_placement: tail|pre_user`. Unmarked evidence is not discarded.
+The inherited-history header explains selection and reminder/non-text filtering.
+The original parent history is never changed.
+
+Selected text and tool results are no longer clipped to per-message character
+prefixes. The existing `context_turns` default (5) and configured `max_turns`
+cap (10 by default) still bound **recent turns**, not bytes or tokens. A session
+with at most five ordinary inputs can transfer its whole selected history even
+with the defaults, including assistant text and service observations from a long
+autonomous turn. `all` removes the turn-count selection; it is not the only way
+to obtain a large prompt.
+
+There is no new summarizer, total-size budget or assumed transcript-retrieval
+capability. Narrow depth/scope when useful; if a single turn is too large, use
+`none` with an explicit bounded brief. Acceptance of oversized inherited prompts
+at each host/provider limit remains unverified. The explicit `instruction` is
+preserved verbatim, including whitespace; blank instructions are still rejected.
+
 #### Host context-transfer witness
 
 The existing `session.spawn` capability receives
