@@ -40,9 +40,14 @@ invent a wheel mapping, install that application, or decide the host's package
 policy. Callbacks must accept both purposes; there is no retry using the version 1
 signature or weaker admission after a refusal.
 
-None and malformed, missing, relative or canonically escaping paths deny without
-fallback. Resource files are valid active paths; source_root must be a directory.
-The same callback may nest; replacing or disabling an active callback is refused.
+By default, None and malformed, missing, relative or canonically escaping paths
+deny without fallback. Passing `allow_source_fallthrough=True` allows returning
+literal `None` for `purpose="source"` to fall through to `SimpleSourceResolver`'s
+ordinary handlers (e.g. local content or Git/SharedSourceStore), while
+`purpose="package"` still denies `None` unconditionally without fallback.
+Resource files are valid active paths; source_root must be a directory.
+The same callback (with the same `allow_source_fallthrough` setting) may nest;
+replacing or disabling an active callback is refused.
 Asyncio tasks inherit their context. Every worker/probe process and independently
 started thread needs its own trusted scope. Pair this with the existing scoped
 dependency-installation prohibition and prepare with install_deps=False; source

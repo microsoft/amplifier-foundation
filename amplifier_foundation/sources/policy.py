@@ -23,20 +23,27 @@ class SourceResolutionDenied(BundleNotFoundError):
     """The active host policy refused a source before handler resolution."""
 
 
-SourceAdmission = Callable[..., ResolvedSource]
-_admission: ContextVar[SourceAdmission | None] = ContextVar(
+SourceAdmission = Callable[..., ResolvedSource | None]
+_admission: ContextVar[tuple[SourceAdmission, bool] | None] = ContextVar(
     "foundation_source_admission", default=None
 )
 
 
 @contextmanager
-def source_resolution_policy(admit: SourceAdmission) -> Iterator[None]:
+def source_resolution_policy(
+    admit: SourceAdmission, *, allow_source_fallthrough: bool = False
+) -> Iterator[None]:
     """Require admission before every SimpleSourceResolver handler.
 
     admit(uri, *, base_path, purpose) must synchronously verify its host-owned binding
     and return an existing absolute ResolvedSource, or raise
-    SourceResolutionDenied. Returning None never enables fallback. The host is
-    responsible for closure membership, file digests and requested/effective
+    SourceResolutionDenied. By default, returning None never enables fallback.
+    When allow_source_fallthrough=True, returning literal None for purpose="source"
+    allows SimpleSourceResolver to fall through to its ordinary handlers (e.g.
+    local files or Git/SharedSourceStore), while purpose="package" ALWAYS requires
+    a verified ResolvedSource and never falls through.
+
+    The host is responsible for closure membership, file digests and requested/effective
     provenance; Foundation checks existence and canonical path containment.
     "source" admits content/metadata reads; "package" additionally admits an
     executable module or needed bundle-root package. Package admission is required
@@ -48,12 +55,16 @@ def source_resolution_policy(admit: SourceAdmission) -> Iterator[None]:
     """
     if not callable(admit):
         raise TypeError("Source admission must be callable")
+    if not isinstance(allow_source_fallthrough, bool):
+        raise TypeError("allow_source_fallthrough must be a boolean")
     current = _admission.get()
-    if current is not None and current is not admit:
+    if current is not None and (
+        current[0] is not admit or current[1] != allow_source_fallthrough
+    ):
         raise SourceResolutionDenied(
             "An active source admission policy cannot be replaced"
         )
-    token = _admission.set(admit)
+    token = _admission.set((admit, allow_source_fallthrough))
     try:
         yield
     finally:
@@ -63,13 +74,16 @@ def source_resolution_policy(admit: SourceAdmission) -> Iterator[None]:
 def admitted_source(
     uri: str, *, base_path: Path, purpose: SourcePurpose = "source"
 ) -> ResolvedSource | None:
-    """Return None only when no host policy is installed."""
+    """Return None when no host policy is installed, or on opted-in source fallthrough."""
     if purpose not in {"source", "package"}:
         raise ValueError("Unknown source admission purpose")
-    admit = _admission.get()
-    if admit is None:
+    policy = _admission.get()
+    if policy is None:
         return None
+    admit, allow_source_fallthrough = policy
     result = admit(uri, base_path=base_path, purpose=purpose)
+    if result is None and purpose == "source" and allow_source_fallthrough:
+        return None
     if not isinstance(result, ResolvedSource):
         raise SourceResolutionDenied(
             "Source admission did not return a prepared source"
