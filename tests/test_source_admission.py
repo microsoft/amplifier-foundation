@@ -529,3 +529,78 @@ async def test_root_classification_admits_each_source_once_per_preparation(
             prepared.resolver.resolve("tool-0", tools[0]["source"])
     assert not (tmp_path / "cache").exists()
     assert not no_handlers
+
+
+@pytest.mark.asyncio
+async def test_allow_source_fallthrough_permits_source_only_and_keeps_package_strict(
+    tmp_path,
+):
+    packaged = tmp_path / "packaged"
+    packaged.mkdir()
+    (packaged / "bundle.yaml").write_text("bundle:\n  name: packaged\n")
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    (custom / "bundle.yaml").write_text("bundle:\n  name: custom\n")
+
+    seen = []
+
+    def admit(uri, *, base_path, purpose):
+        seen.append((uri, purpose))
+        if uri == URI:
+            return ResolvedSource(packaged, packaged)
+        if purpose == "source":
+            return None
+        raise SourceResolutionDenied("Package is not included in the selected release")
+
+    resolver = SimpleSourceResolver(tmp_path / "cache")
+    registry = BundleRegistry(tmp_path / "registry", strict=True, persist=False)
+
+    with source_resolution_policy(admit, allow_source_fallthrough=True):
+        # Packaged source resolves directly without handlers.
+        assert (await resolver.resolve(URI, purpose="source")).active_path == packaged.resolve()
+        # Unpackaged content falls through to ordinary handlers.
+        loaded = await registry.load(str(custom))
+        assert loaded.name == "custom"
+        assert (await resolver.resolve(str(custom), purpose="source")).active_path == custom.resolve()
+        # Unpackaged executable package ALWAYS fails closed (even if admit returns None).
+        with pytest.raises(SourceResolutionDenied):
+            await resolver.resolve(str(custom), purpose="package")
+
+    # Even if a buggy callback returns None for purpose="package", policy denies it.
+    def always_none(uri, *, base_path, purpose):
+        return None
+
+    with source_resolution_policy(always_none, allow_source_fallthrough=True):
+        assert (await resolver.resolve(str(custom), purpose="source")).active_path == custom.resolve()
+        with pytest.raises(SourceResolutionDenied, match="prepared source"):
+            await resolver.resolve(str(custom), purpose="package")
+        with pytest.raises(SourceResolutionDenied, match="prepared source"):
+            await ModuleActivator(cache_dir=tmp_path / "cache", install_deps=False).activate(
+                "tool-custom", str(custom)
+            )
+
+
+@pytest.mark.asyncio
+async def test_allow_source_fallthrough_nesting_and_type_checks(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    admit = admission(root)
+
+    with pytest.raises(TypeError, match="boolean"):
+        with source_resolution_policy(admit, allow_source_fallthrough="yes"):  # type: ignore[arg-type]
+            pass
+
+    with source_resolution_policy(admit, allow_source_fallthrough=True):
+        # Same callback and same flag may nest.
+        with source_resolution_policy(admit, allow_source_fallthrough=True):
+            assert (await SimpleSourceResolver().resolve(URI)).active_path == root.resolve()
+        # Changing allow_source_fallthrough in a nested scope is refused.
+        with pytest.raises(SourceResolutionDenied, match="cannot be replaced"):
+            with source_resolution_policy(admit, allow_source_fallthrough=False):
+                pass
+
+    with source_resolution_policy(admit, allow_source_fallthrough=False):
+        with pytest.raises(SourceResolutionDenied, match="cannot be replaced"):
+            with source_resolution_policy(admit, allow_source_fallthrough=True):
+                pass
+
