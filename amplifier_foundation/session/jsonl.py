@@ -26,7 +26,7 @@ from .shared_state import FileStamp, file_stamp as _posix_stamp
 
 _CACHE: OrderedDict[tuple[Path, str], TranscriptIndex] = OrderedDict()
 _LOCK = RLock()
-_MAX_ROWS = 100_000
+_MAX_ROWS = 500_000
 _MAX_FILES = 64
 
 
