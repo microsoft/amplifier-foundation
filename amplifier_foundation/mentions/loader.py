@@ -13,6 +13,28 @@ from .protocol import MentionResolverProtocol, RelativeMentionResolverProtocol
 from .utils import format_directory_listing
 
 
+def _is_bundle_namespace_mention(mention: str) -> bool:
+    """Return True for logical bundle namespace references.
+
+    Matches references such as ``@work:context/system.md`` or
+    ``skills:context/skills-instructions.md``, while excluding Windows drive
+    paths (``C:\\...``, ``C:/...``) and URL schemes (``https://...``).
+    Omitting the resolved absolute filesystem path for bundle-namespaced
+    context keeps system prompts byte-stable across app updates and bundle
+    cache directories so provider prompt caches and thinking bindings remain
+    valid.
+    """
+    body = mention[1:] if mention.startswith("@") else mention
+    if ":" not in body:
+        return False
+    prefix, rest = body.split(":", 1)
+    if not prefix or not rest or rest.startswith("//"):
+        return False
+    if len(prefix) == 1 and prefix.isalpha() and rest[0] in ("/", "\\"):
+        return False
+    return all(ch.isalnum() or ch in "-_." for ch in prefix)
+
+
 def format_context_block(
     deduplicator: ContentDeduplicator,
     mention_to_path: dict[str, Path] | None = None,
@@ -61,9 +83,16 @@ def format_context_block(
             resolved = p.resolve()
             mentions = path_to_mentions.get(resolved, [])
             if mentions:
-                # Show each @mention with its resolved path
+                # For logical bundle namespace references (@work:context/...,
+                # skills:context/...), emit only the stable logical URI so
+                # volatile install-hash / cache directory paths never bust
+                # prompt caches or thinking bindings across app updates.
+                # Local file mentions (@AGENTS.md) retain their resolved path.
                 for m in mentions:
-                    path_displays.append(f"{m} → {resolved}")
+                    if _is_bundle_namespace_mention(m):
+                        path_displays.append(m)
+                    else:
+                        path_displays.append(f"{m} → {resolved}")
             else:
                 # No @mention tracked, just show path
                 path_displays.append(str(resolved))
