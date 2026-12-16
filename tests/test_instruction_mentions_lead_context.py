@@ -256,11 +256,55 @@ async def test_no_instruction_mentions_output_is_byte_identical(
 
     expected = (
         f"{instruction}\n\n---\n\n"
-        f'<context_file paths="a:ctx.md \u2192 {a.resolve()}">\nAAA body\n</context_file>'
+        '<context_file paths="a:ctx.md">\nAAA body\n</context_file>'
         "\n\n"
-        f'<context_file paths="b:ctx.md \u2192 {b.resolve()}">\nBBB body\n</context_file>'
+        '<context_file paths="b:ctx.md">\nBBB body\n</context_file>'
     )
     assert prompt == expected
+
+
+@pytest.mark.asyncio
+async def test_bundle_context_prompt_is_byte_stable_across_install_roots(
+    tmp_path: Path,
+) -> None:
+    """Moving a bundle to a new install-hash directory must not change the
+    emitted system prompt (preserving provider prompt caches and thinking
+    bindings across app updates)."""
+    root_a = tmp_path / "payload_hash_1111"
+    root_b = tmp_path / "payload_hash_2222"
+    a_sys = _write(root_a / "context" / "system.md", "Core guidance.")
+    b_sys = _write(root_b / "context" / "system.md", "Core guidance.")
+    a_ctx = _write(root_a / "context" / "skills.md", "Skills guidance.")
+    b_ctx = _write(root_b / "context" / "skills.md", "Skills guidance.")
+
+    bundle_a = Bundle(
+        name="work",
+        base_path=root_a,
+        instruction="@work:context/system.md",
+        context={"work:context/skills.md": a_ctx},
+        source_base_paths={"work": root_a},
+    )
+    bundle_b = Bundle(
+        name="work",
+        base_path=root_b,
+        instruction="@work:context/system.md",
+        context={"work:context/skills.md": b_ctx},
+        source_base_paths={"work": root_b},
+    )
+
+    prompt_a = await _make_prepared(bundle_a)._create_system_prompt_factory(
+        bundle_a, _make_mock_session()
+    )()
+    prompt_b = await _make_prepared(bundle_b)._create_system_prompt_factory(
+        bundle_b, _make_mock_session()
+    )()
+
+    assert prompt_a == prompt_b
+    assert "payload_hash_1111" not in prompt_a
+    assert "payload_hash_2222" not in prompt_b
+    assert 'paths="@work:context/system.md"' in prompt_a
+    assert 'paths="work:context/skills.md"' in prompt_a
+    assert a_sys.exists() and b_sys.exists()
 
 
 # ── 4. NO-REGRESSION GUARD: mentions:resolved semantics unchanged ───────────
