@@ -1716,6 +1716,7 @@ class CallerSources:
     def __init__(self, provenance=None):
         self.sources, self.compiled = {}, {}
         self.ipv6_source = None
+        self.ipv6_version = None
         self.add(SCRIPT, "installed_consumer_compat", "harness", digest(SCRIPT))
         stdlib = Path(sysconfig.get_path("stdlib"))
         for module in ("socket", "threading", "platform", "asyncio.base_events", "asyncio.events",
@@ -1745,10 +1746,12 @@ class CallerSources:
                     self.add(path, ".".join(parts), "installed", evidence["sha256"])
         urllib = (provenance or {}).get("distributions", {}).get("urllib3", {})
         evidence = urllib.get("files", {}).get("urllib3/util/connection.py", {})
-        if urllib.get("version") == "2.8.0" and evidence.get("sha256") == IPV6_SOURCE_SHA256:
+        urllib_version = urllib.get("version")
+        if urllib_version in ("2.8.0", "2.8.1") and evidence.get("sha256") == IPV6_SOURCE_SHA256:
             path = Path(evidence["path"])
             if path.is_relative_to(Path(sys.prefix)) and "site-packages" in path.parts:
                 self.ipv6_source = path
+                self.ipv6_version = urllib_version
                 self.add(path, "urllib3.util.connection", "installed", IPV6_SOURCE_SHA256)
 
     def add(self, path, module, kind, sha256):
@@ -1918,7 +1921,7 @@ class SocketGuard:
                     or "HAS_IPV6" in module_frame.f_globals):
                 return False
             receipt = {
-                "dependency": "urllib3", "version": "2.8.0", "source_sha256": IPV6_SOURCE_SHA256,
+                "dependency": "urllib3", "version": sources.ipv6_version, "source_sha256": IPV6_SOURCE_SHA256,
                 "attempt_index": len(self.attempts) - 1, "status": "pending-post-import-verification",
                 "bind_allowed": False, "socket_closed": False, "has_ipv6_false": False,
             }
