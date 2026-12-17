@@ -1894,14 +1894,17 @@ def ipv6_model(harness, public_bodies, tmp_path, monkeypatch):
     return run, state
 
 
+@pytest.mark.parametrize("urllib3_version", ["2.8.0", "2.8.1"])
 def test_exact_public_ipv6_import_body_is_blocked_retained_closed_and_accounted(
-    harness, ipv6_model, tmp_path,
+    harness, ipv6_model, tmp_path, urllib3_version,
 ):
     run, state = ipv6_model
+    state.version = urllib3_version
     guard, report, module, _ = run()
     assert guard.attempts == ["socket.bind"]
     assert module.HAS_IPV6 is False and state.closes == 1 and state.sockets[0].fd == -1
     receipt = report["expected_blocked_capability_probes"][0]
+    assert receipt["version"] == urllib3_version
     assert receipt["status"] == "pending-post-import-verification"
     assert guard.blocked_details[0]["policy_classification"].endswith("pending-verification")
     assert guard.blocked_details[0]["address"]["classification"] == "ip-loopback"
@@ -1935,7 +1938,7 @@ def test_capability_probe_accounting_refuses_every_nonmatching_or_unsettled_case
 ):
     run, state = ipv6_model
     if fault == "wrong-version":
-        state.version = "2.8.1"
+        state.version = "2.9.0"
     elif fault == "wrong-record-hash":
         state.metadata_hash = "0" * 64
     elif fault == "mutated-source":
