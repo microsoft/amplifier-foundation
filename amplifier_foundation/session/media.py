@@ -19,6 +19,7 @@ import re
 import stat
 import tempfile
 import threading
+import time
 import uuid
 import warnings
 from collections.abc import Mapping
@@ -392,6 +393,13 @@ class SessionMediaStore:
                 self._write(self._root, "owner.json", {"v": 1, "session_id": self.session_id})
             elif owner != {"v": 1, "session_id": self.session_id}:
                 raise MediaRefusal("media root belongs to a different session")
+            if os.name == "nt" and not read_only:
+                # Visible names may survive a previous failed initialization.
+                # Reopening a writer must finish every owned-directory barrier.
+                self._fsync_file(self._root, "owner.json")
+                for directory in self._dirs.values():
+                    os.fsync(directory)
+                os.fsync(self._root)
         except BaseException:
             self.close()
             raise
@@ -814,6 +822,9 @@ class SessionMediaStore:
                 retained = disposition == "retain" and ref in refs
                 if record is not None and record["state"] == "dropped" and not retained:
                     # Reconcile an identical partially persisted drop operation.
+                    if os.name == "nt":
+                        self._fsync_file(self._dirs["records"], record_name)
+                        os.fsync(self._dirs["records"])
                     continue
                 checked = self.validate_ref(ref, committed=False, check_expiry=False)
                 self._validate_origin_relation(provenance, checked)
@@ -905,20 +916,25 @@ class SessionMediaStore:
                     observation = json.loads(line)
                     if observation["staging"]:
                         self._retire_committed_stage(observation)
+            if os.name == "nt":
+                # Expiry revokes deletion authority, not an outstanding directory
+                # flush. One barrier covers all retirements, even an empty retry.
+                os.fsync(self._dirs["staging"])
             self._checkpoints = {checkpoint_key: receipt}
         # This pipeline acknowledges only the existing legacy canonical source.
         # A caller-supplied diagnostic kind cannot select a different format.
         return {"state": "committed", "durability": "legacy-checkpoint-backed",
                 "ref_count": count}
 
-    def _remove_stage(self, name: str) -> None:
+    def _remove_stage(self, name: str, *, sync: bool = True) -> None:
         directory = self._dirs["staging"]
         for entry in (name, name + ".json"):
             try:
                 os.unlink(entry, dir_fd=directory)
             except FileNotFoundError:
                 pass
-        os.fsync(directory)
+        if sync:
+            os.fsync(directory)
 
     def _owns_stage(self, record: dict) -> bool:
         name, ref = record.get("staging"), record["ref"]
@@ -935,11 +951,8 @@ class SessionMediaStore:
         directory = self._dirs["staging"]
         try:
             if not self._owns_stage(record):
-                if os.name == "nt":
-                    # Both unlinks may have succeeded before a failed flush.
-                    # No deletion is authorized here; repeat the pinned barrier
-                    # even when the matching receipt is already absent.
-                    os.fsync(directory)
+                # Windows ACK performs one unconditional directory barrier after
+                # the loop, including when both unlinks previously succeeded.
                 return
             # Only a surviving stage needs another record read. Its current
             # committed owner must still name the stage observed before the flush.
@@ -950,7 +963,10 @@ class SessionMediaStore:
                 self._verify_file(ref, directory, name)
             except FileNotFoundError:
                 pass  # Reconcile interruption between the two unlinks.
-            self._remove_stage(name)
+            if os.name == "nt":
+                self._remove_stage(name, sync=False)
+            else:
+                self._remove_stage(name)
         except (OSError, ValueError):
             if os.name == "nt":
                 raise
@@ -960,12 +976,21 @@ class SessionMediaStore:
     @staticmethod
     def _fsync_file(directory: int, name: str) -> None:
         if os.name == "nt":
-            fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
-            try:
-                _private_file(fd)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            for attempt in range(6):
+                try:
+                    fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
+                    try:
+                        _private_file(fd)
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    break
+                except OSError as exc:
+                    # A transient observer can overlap the write-mode flush open.
+                    # Only sharing violations retry; the final failure is fatal.
+                    if getattr(exc, "winerror", None) != 32 or attempt == 5:
+                        raise
+                    time.sleep(0.025)
             return
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         try:

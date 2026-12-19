@@ -503,24 +503,79 @@ def test_native_extended_long_path_roundtrip_and_cleanup(tmp_path):
     shutil.rmtree(Path("\\\\?\\" + str(tmp_path)))
 
 
-@native
 @pytest.mark.parametrize("error", [ValueError, KeyboardInterrupt])
 @pytest.mark.parametrize("already_closed", [False, True])
-def test_native_fdopen_failure_releases_handle(store, monkeypatch, error, already_closed):
-    directory = store._dirs["staging"]
-    fd = win.media_os.open("probe.bin", os.O_RDWR | os.O_CREAT | os.O_EXCL, dir_fd=directory)
+def test_fdopen_failure_releases_handle(tmp_path, monkeypatch, error, already_closed):
+    path = tmp_path / "probe.bin"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
 
-    def fail(*args, **kwargs):
+    def fail(raw):
         if already_closed:
-            os.close(fd)  # io.open can close its FileIO during failed wrapping.
+            raw.close()
         raise error("synthetic stream construction failure")
 
-    monkeypatch.setattr(win.os, "fdopen", fail)
+    monkeypatch.setattr(win.io, "BufferedReader", fail)
     with pytest.raises(error):
         win.media_os.fdopen(fd, "rb")
     with pytest.raises(OSError):
         os.fstat(fd)
-    (store.root / "staging" / "probe.bin").unlink()
+    path.unlink()
+
+
+@pytest.mark.parametrize("mode", ["rb", "wb", "w+b"])
+def test_fdopen_wrapper_failure_never_closes_recycled_descriptor(tmp_path, monkeypatch, mode):
+    first, second = tmp_path / "first", tmp_path / "second"
+    fd = os.open(first, os.O_RDWR | os.O_CREAT, 0o600)
+    recycled = []
+
+    def fail(raw):
+        assert raw.fileno() == fd
+        raw.close()
+        replacement = os.open(second, os.O_RDWR | os.O_CREAT, 0o600)
+        if replacement != fd:
+            os.dup2(replacement, fd)
+            os.close(replacement)
+        recycled.append(fd)
+        raise ValueError("wrapping failed after raw closed and descriptor was reused")
+
+    wrapper = {"rb": "BufferedReader", "wb": "BufferedWriter", "w+b": "BufferedRandom"}[mode]
+    monkeypatch.setattr(win.io, wrapper, fail)
+    try:
+        with pytest.raises(ValueError, match="descriptor was reused"):
+            win.media_os.fdopen(fd, mode)
+        assert recycled == [fd]
+        os.write(fd, b"still owned by the unrelated operation")
+        os.lseek(fd, 0, 0)
+        assert os.read(fd, 100) == b"still owned by the unrelated operation"
+    finally:
+        if recycled:
+            os.close(fd)
+
+
+@pytest.mark.parametrize("mode", ["invalid", "rr", ""])
+def test_fileio_init_failure_leaves_descriptor_with_caller(tmp_path, mode):
+    # Qualify CPython's ownership boundary with the real constructor on POSIX/NT.
+    fd = os.open(tmp_path / "probe", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        with pytest.raises(ValueError):
+            io.FileIO(fd, mode, closefd=True)
+        os.write(fd, b"still owned")
+    finally:
+        os.close(fd)
+
+
+def test_fdopen_fileio_init_failure_closes_untransferred_descriptor(tmp_path, monkeypatch):
+    fd = os.open(tmp_path / "probe", os.O_RDWR | os.O_CREAT, 0o600)
+    real = io.FileIO
+
+    def fail(fd, mode, **kwargs):
+        return real(fd, "invalid", **kwargs)
+
+    monkeypatch.setattr(win.io, "FileIO", fail)
+    with pytest.raises(ValueError):
+        win.media_os.fdopen(fd, "rb")
+    with pytest.raises(OSError):
+        os.fstat(fd)
 
 
 @native
@@ -751,13 +806,57 @@ def test_native_short_temp_alias_does_not_hide_junction(tmp_path, monkeypatch):
     target.mkdir()
     link = tmp_path / "tempjunction"
     junction(link, target)
-    monkeypatch.setattr(win.tempfile, "gettempdir", lambda: str(link))
     try:
+        monkeypatch.setattr(win.tempfile, "gettempdir", lambda: str(link))
+        with pytest.raises(MediaRefusal):
+            win.temporary_files.TemporaryFile()
+        short = C.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+        short.restype, short.argtypes = win.DWORD, [C.c_wchar_p, C.c_wchar_p, win.DWORD]
+        buffer = C.create_unicode_buffer(32768)
+        assert short(str(link), buffer, len(buffer))
+        if buffer.value.casefold() == str(link).casefold():
+            pytest.skip("NTFS 8.3 name creation disabled on this volume")
+        assert "~" in buffer.value
+        monkeypatch.setattr(win.tempfile, "gettempdir", lambda: buffer.value)
         with pytest.raises(MediaRefusal):
             win.temporary_files.TemporaryFile()
     finally:
         link.rmdir()
     assert not list(target.iterdir())
+
+
+@native
+def test_native_writer_reopen_retries_media_root_flush_after_visible_owner(tmp_path, monkeypatch):
+    root = tmp_path / "media"
+    real, seen, paths, fault = win.api().flush, [], [], [True]
+
+    def flush(handle):
+        path = win.api().final(handle)
+        paths.append(path)
+        if path == win.disk_path(root) and (root / "owner.json").exists():
+            seen.append("media")
+            if fault[0]:
+                raise denied()
+        real(handle)
+
+    monkeypatch.setattr(win.api(), "flush", flush)
+    for _ in range(2):
+        with pytest.raises(OSError) as caught:
+            SessionMediaStore(root, "session1")
+        assert caught.value.winerror == 5
+        assert json.loads((root / "owner.json").read_bytes()) == {"v": 1, "session_id": "session1"}
+    assert seen == ["media"] * 2
+    fault[0] = False
+    paths.clear()
+    store = SessionMediaStore(root, "session1")
+    try:
+        assert seen == ["media"] * 3
+        assert paths == [win.disk_path(root / name) for name in (
+            "owner.json", "assets", "staging", "records", "origins",
+        )] + [win.disk_path(root)]
+        assert ingest(store)
+    finally:
+        store.close()
 
 
 @native

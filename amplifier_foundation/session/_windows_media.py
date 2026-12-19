@@ -16,6 +16,7 @@ No access-denied exception is accepted on a file or the session/media subtree.
 from __future__ import annotations
 
 import ctypes as C
+import io
 import os
 import re
 import tempfile
@@ -552,18 +553,22 @@ class MediaOS:
                     raise
         return descriptor(opened, os.O_RDWR if write else os.O_RDONLY)
 
-    def fdopen(self, fd, *args, **kwargs):
+    def fdopen(self, fd, mode):
+        # This adapter only serves the media pipeline's binary streams.
         try:
-            return os.fdopen(fd, *args, **kwargs)
+            wrapper = {"rb": io.BufferedReader, "wb": io.BufferedWriter,
+                       "w+b": io.BufferedRandom}[mode]
+            raw = io.FileIO(fd, mode, closefd=True)
         except BaseException:
-            # io.open may already own (and close) the raw descriptor when stream
-            # construction fails. Never mask the original error with EBADF.
-            try:
-                os.fstat(fd)
-            except OSError:
-                pass
-            else:
-                os.close(fd)
+            # FileIO takes descriptor ownership only after successful init.
+            os.close(fd)
+            raise
+        try:
+            return wrapper(raw)
+        except BaseException:
+            # Wrapping may have closed raw and recycled its integer descriptor.
+            # Closing the owning object is idempotent; os.close(fd) is NOT safe.
+            raw.close()
             raise
 
     def close(self, fd):
