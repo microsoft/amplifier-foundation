@@ -40,13 +40,14 @@ different durability or reconstruct receipt authority.
 
 ## Source binding and reload
 
-The receipt verifies the exact primary inode/content and canonical rows after
-file and directory fsync. It refuses pending append, backup recovery, symlink or
+The receipt verifies the exact primary file identity/content and canonical rows
+after file and directory durability barriers (POSIX fsync or Windows NTFS
+FlushFileBuffers, as specified below). It refuses pending append, backup recovery, symlink or
 parent traversal, changed source, ambiguous JSON and altered/forged receipts.
 Iterators must be exhausted: a late source check can refuse after yielding a ref.
 The store exhausts verification, flushes each referenced record and flushes their
 shared directory once before binding acceptance or retiring any staging. A failed
-directory flush leaves staging available for a later acknowledgement.
+record-directory flush leaves staging available for a later acknowledgement.
 
 After the source verifier finishes, a durable, unexpired image's verified asset
 and committed record own its original bytes. The writer can retire that
@@ -54,6 +55,28 @@ observation's matching temporary body and staging receipt. Interrupted cleanup
 is retried by a later ACK of the same ref. Request-only, dropped, expired,
 unverified or unrelated staging evidence is left alone. Cleanup does not change
 model access, original expiry or the need for a fresh ACK after reopening.
+On Windows, the staging directory must also flush before in-memory acceptance
+is installed. If the entries have already been removed when that flush fails,
+a later ACK repeats the staging directory barrier even with both entries absent.
+Duplicate-stage retirement and identical publication retries likewise cannot
+bypass a previously failed owned-directory barrier.
+
+### Windows NTFS durability boundary (Option A)
+
+Windows qualifies local fixed NTFS with native, no-reparse, handle-bound file
+identity and a pinned ancestor chain. Owned media objects use protected
+TokenUser/SYSTEM DACLs. Every written canonical file and every created or mutated
+directory in the owned session/media subtree MUST flush via FlushFileBuffers.
+An access-denied error on any such file or directory is fatal; it is not a
+successful acknowledgement or publication.
+
+Checkpoint acknowledgement flushes the canonical transcript file and session
+directory, then walks upward through pre-existing ancestors. It stops only at
+ERROR_ACCESS_DENIED on a pre-existing ancestor above the session root (for
+example C:\Users or C:\ for a standard user). Other errors still refuse.
+This explicitly scoped Windows boundary does not promise a volume-root flush
+or survival of volume failure, and does not require administrator privileges.
+POSIX file and all-ancestor fsync behavior is unchanged.
 
 Only scalar `receipt.verify()` facts may be journaled; private paths, callbacks,
 seals and live receipts are not durable authority. Reopening the same media store
@@ -80,7 +103,8 @@ row resident, but no bound within one huge JSON row. Repeated refs and provider
 checks can repeat that work. Binary buffering uses the same securely opened
 no-follow primary descriptor; it adds no cache or reusable verification authority
 and does not skip any source checks. This is not a bounded-append implementation or a
-latency SLA. Durability is POSIX-only; the participating positive bridge ABI is
+latency SLA. Durability uses qualified POSIX descriptors or the Windows NTFS
+boundary above; the participating positive bridge ABI is
 exactly Core 2.0.2 and assumes a cooperative, explicitly owned host graph.
 
 No transcript-v2, conversion, migration, activation, child forwarding, fork,

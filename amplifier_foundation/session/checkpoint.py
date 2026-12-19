@@ -8,8 +8,11 @@ authority: a resumed process must acknowledge the actual saved primary again.
 
 The compatibility API scans the saved prefix (O(history)), with at most one
 decoded row resident. It is not the future bounded-append writer or a guarantee
-against a non-cooperating writer. POSIX file/directory fsync is supported here;
-Windows is explicitly refused until its native acknowledgement path qualifies.
+against a non-cooperating writer. POSIX uses file/directory fsync. Windows local
+NTFS flushes the file and session directory unconditionally, then ancestors
+upward until a pre-existing ancestor above the session denies write/flush access
+(ERROR_ACCESS_DENIED). This standard-user boundary never excuses a failed file
+or session-directory flush; it does not promise volume-root durability.
 """
 
 from __future__ import annotations
@@ -56,6 +59,11 @@ def _absolute(path: str | Path) -> Path:
 def _primary(session_dir: Path, *, writable: bool = False,
              _filename: str = "transcript.jsonl", _pending: bool = True):
     """Pin lexical ancestors and open the regular primary without following links."""
+    if os.name == "nt":
+        from ._windows_media import primary
+        with primary(session_dir, writable=writable, filename=_filename, pending=_pending) as opened:
+            yield opened
+        return
     if os.name != "posix":
         raise CheckpointRefused("Legacy checkpoint acknowledgement is POSIX-only")
     absolute = _absolute(session_dir)
@@ -286,11 +294,15 @@ def acknowledge_legacy_checkpoint(
             digest.update(chunk)
         if _stamp(os.fstat(stream.fileno())) != before:
             raise CheckpointRefused("Canonical checkpoint source changed")
-        os.fsync(stream.fileno())
-        # Flush the leaf and each newly linked ancestor without guessing which
-        # directories the host just created. This changes no payload or layout.
-        for descriptor in reversed(directories):
-            os.fsync(descriptor)
+        if os.name == "nt":
+            from ._windows_media import flush_checkpoint
+            flush_checkpoint(stream.fileno(), directories)
+        else:
+            os.fsync(stream.fileno())
+            # Flush the leaf and each newly linked ancestor without guessing which
+            # directories the host just created. This changes no payload or layout.
+            for descriptor in reversed(directories):
+                os.fsync(descriptor)
         if _stamp(os.fstat(stream.fileno())) != before:
             raise CheckpointRefused("Canonical checkpoint source changed during flush")
         receipt = LegacyCheckpointReceipt(

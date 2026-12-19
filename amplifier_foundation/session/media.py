@@ -1,7 +1,8 @@
 """Session-owned original media. Hosts own policy, origins and checkpoints.
 
 No application root selection, transcript writer or vendor wire encoding lives
-here. Durability currently requires qualified POSIX descriptors/directory fsync.
+here. Durability uses POSIX descriptors/directory fsync or native Windows NTFS
+handles with the documented session-subtree FlushFileBuffers boundary.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import re
 import stat
 import tempfile
 import threading
+import time
 import uuid
 import warnings
 from collections.abc import Mapping
@@ -30,6 +32,14 @@ try:
     import fcntl
 except ImportError:  # Text/ref readers remain importable on unqualified platforms.
     fcntl = None
+
+if os.name == "nt":
+    from . import _windows_media
+    # Internal descriptor adapter only; never monkeypatch the process-wide os
+    # module. Keep every POSIX operation and the shared state machine unchanged.
+    os = _windows_media.media_os
+    fcntl = _windows_media.flock
+    tempfile = _windows_media.temporary_files
 
 MEDIA_NAMESPACE = "experimental.media.v1"
 _SESSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,220}$")
@@ -157,8 +167,20 @@ class MediaPolicy:
         return replace(self, **changes)
 
 
+def _windows_resource_byte_limit(fd: int, policy: MediaPolicy) -> int:
+    try:
+        available = _windows_media.capacity(fd)
+        if policy.max_bytes is not None:
+            available = min(available, policy.max_bytes)
+        return _positive(available, "available image storage bytes")
+    except OSError as exc:
+        raise MediaRefusal("cannot establish filesystem media resource bound") from exc
+
+
 def _resource_byte_limit(fd: int, policy: MediaPolicy) -> int:
     """Real capacity of the held destination, not a package observation quota."""
+    if os.name == "nt":
+        return _windows_resource_byte_limit(fd, policy)
     try:
         space = os.fstatvfs(fd)
         block_size = _positive(space.f_frsize, "filesystem fragment size")
@@ -215,6 +237,8 @@ def media_policy_for_root(
 
 
 def _private_file(fd: int) -> os.stat_result:
+    if os.name == "nt":
+        return _windows_media.private_file(fd)
     value = os.fstat(fd)
     if not stat.S_ISREG(value.st_mode) or value.st_nlink != 1:
         raise MediaRefusal("media descriptor is not a private regular file")
@@ -224,6 +248,8 @@ def _private_file(fd: int) -> os.stat_result:
 
 
 def _directory(parent: int, name: str, *, create: bool = True) -> int:
+    if os.name == "nt":
+        return _windows_media.child_directory(parent, name, create=create)
     if create:
         try:
             os.mkdir(name, 0o700, dir_fd=parent)
@@ -239,6 +265,8 @@ def _directory(parent: int, name: str, *, create: bool = True) -> int:
 
 
 def _root_descriptor(root: Path, *, create: bool = True) -> int:
+    if os.name == "nt":
+        return _windows_media.root_directory(root, create=create)
     if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
         raise MediaRefusal("media durability requires qualified POSIX descriptors")
     if not root.is_absolute() or ".." in root.parts or root == Path("/"):
@@ -365,6 +393,12 @@ class SessionMediaStore:
                 self._write(self._root, "owner.json", {"v": 1, "session_id": self.session_id})
             elif owner != {"v": 1, "session_id": self.session_id}:
                 raise MediaRefusal("media root belongs to a different session")
+            if os.name == "nt" and not read_only:
+                # Visible names may survive a previous failed initialization; owner.json
+                # bytes were flushed before replacement, so finish every owned-directory barrier.
+                for directory in self._dirs.values():
+                    os.fsync(directory)
+                os.fsync(self._root)
         except BaseException:
             self.close()
             raise
@@ -511,7 +545,9 @@ class SessionMediaStore:
             try:
                 self._remove_stage(name)
             except OSError:
-                pass  # The original record remains authoritative.
+                if os.name == "nt":
+                    raise
+                # POSIX: the original record remains authoritative.
             return ref
         self._write(self._dirs["staging"], name + ".json", {
             "v": 1, "state": "staged", "staging": name, "origin": origin,
@@ -758,6 +794,24 @@ class SessionMediaStore:
             if saved["publication"] is not None:
                 if saved["publication"] != publication:
                     raise MediaRefusal("conflicting publication for actual media origin")
+                if os.name == "nt":
+                    # A visible replace is not proof of the parent flush. Repeat
+                    # matching record/asset barriers on every publication retry.
+                    for ref in saved["refs"]:
+                        name = _key(ref) + ".json"
+                        record = self._read(self._dirs["records"], name)
+                        if (not record or record.get("ref") != ref
+                                or record.get("state") not in {"published", "committed", "dropped"}):
+                            raise MediaRefusal("publication record is not settled")
+                        if disposition == "retain" and ref in refs:
+                            self.validate_ref(ref, committed=False, check_expiry=False)
+                            self._verify_file(ref, self._dirs["assets"], ref["sha256"])
+                            self._fsync_file(self._dirs["assets"], ref["sha256"])
+                            os.fsync(self._dirs["assets"])
+                        self._fsync_file(self._dirs["records"], name)
+                    os.fsync(self._dirs["records"])
+                    self._fsync_file(self._dirs["origins"], origin_key + ".json")
+                    os.fsync(self._dirs["origins"])
                 return {"refs": copy.deepcopy(refs if disposition == "retain" else []),
                         "publication": {"state": "published" if refs and disposition == "retain" else "dropped",
                                         "durability": "assets-only" if refs and disposition == "retain" else "none"}}
@@ -767,6 +821,9 @@ class SessionMediaStore:
                 retained = disposition == "retain" and ref in refs
                 if record is not None and record["state"] == "dropped" and not retained:
                     # Reconcile an identical partially persisted drop operation.
+                    if os.name == "nt":
+                        self._fsync_file(self._dirs["records"], record_name)
+                        os.fsync(self._dirs["records"])
                     continue
                 checked = self.validate_ref(ref, committed=False, check_expiry=False)
                 self._validate_origin_relation(provenance, checked)
@@ -858,20 +915,25 @@ class SessionMediaStore:
                     observation = json.loads(line)
                     if observation["staging"]:
                         self._retire_committed_stage(observation)
+            if os.name == "nt":
+                # Expiry revokes deletion authority, not an outstanding directory
+                # flush. One barrier covers all retirements, even an empty retry.
+                os.fsync(self._dirs["staging"])
             self._checkpoints = {checkpoint_key: receipt}
         # This pipeline acknowledges only the existing legacy canonical source.
         # A caller-supplied diagnostic kind cannot select a different format.
         return {"state": "committed", "durability": "legacy-checkpoint-backed",
                 "ref_count": count}
 
-    def _remove_stage(self, name: str) -> None:
+    def _remove_stage(self, name: str, *, sync: bool = True) -> None:
         directory = self._dirs["staging"]
         for entry in (name, name + ".json"):
             try:
                 os.unlink(entry, dir_fd=directory)
             except FileNotFoundError:
                 pass
-        os.fsync(directory)
+        if sync:
+            os.fsync(directory)
 
     def _owns_stage(self, record: dict) -> bool:
         name, ref = record.get("staging"), record["ref"]
@@ -888,6 +950,8 @@ class SessionMediaStore:
         directory = self._dirs["staging"]
         try:
             if not self._owns_stage(record):
+                # Windows ACK performs one unconditional directory barrier after
+                # the loop, including when both unlinks previously succeeded.
                 return
             # Only a surviving stage needs another record read. Its current
             # committed owner must still name the stage observed before the flush.
@@ -898,13 +962,35 @@ class SessionMediaStore:
                 self._verify_file(ref, directory, name)
             except FileNotFoundError:
                 pass  # Reconcile interruption between the two unlinks.
-            self._remove_stage(name)
+            if os.name == "nt":
+                self._remove_stage(name, sync=False)
+            else:
+                self._remove_stage(name)
         except (OSError, ValueError):
+            if os.name == "nt":
+                raise
             # Leave uncertain evidence for recovery. Cleanup cannot revoke an ACK.
             return
 
     @staticmethod
     def _fsync_file(directory: int, name: str) -> None:
+        if os.name == "nt":
+            for attempt in range(6):
+                try:
+                    fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
+                    try:
+                        _private_file(fd)
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    break
+                except OSError as exc:
+                    # A transient observer can overlap the write-mode flush open.
+                    # Only sharing violations retry; the final failure is fatal.
+                    if getattr(exc, "winerror", None) != 32 or attempt == 5:
+                        raise
+                    time.sleep(0.025)
+            return
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         try:
             _private_file(fd)
@@ -1003,6 +1089,16 @@ class SessionMediaStore:
 
     def close(self) -> None:
         if self._closed:
+            return
+        if os.name == "nt":
+            try:
+                self.revoke()
+            finally:
+                self._closed = True
+                descriptors = [*self._dirs.values(), self._ownership, self._root]
+                self._dirs.clear()
+                self._ownership = None
+                _windows_media.close_handles(descriptors)
             return
         self.revoke()
         self._closed = True
