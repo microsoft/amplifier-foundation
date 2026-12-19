@@ -5,9 +5,12 @@ import hashlib
 import io
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
@@ -38,7 +41,7 @@ native = pytest.mark.skipif(os.name != "nt", reason="Native Windows local NTFS q
     r"C:\media\NUL", r"C:\media\trailing.", r"C:\media\trailing ",
 ])
 def test_namespaces_refused_before_io(path):
-    with pytest.raises(ValueError):
+    with pytest.raises(MediaRefusal):
         win.disk_path(path)
 
 
@@ -197,12 +200,28 @@ def test_native_capacity_and_quota_fail_closed(store, monkeypatch):
 
 
 @native
-def test_native_file_and_owned_directory_flush_failure_cannot_commit(store, monkeypatch):
+@pytest.mark.parametrize("failure", ["file", "directory"])
+def test_native_file_and_owned_directory_flush_failure_cannot_commit(store, monkeypatch, failure):
     ref = ingest(store)
     real = win.api().flush
-    monkeypatch.setattr(win.api(), "flush", lambda h: (_ for _ in ()).throw(denied()))
+    seen = []
+
+    def fail_selected(handle):
+        info = win.FILE_INFO()
+        win.api().ok(win.api().GetFileInformationByHandle(handle, C.byref(info)))
+        kind = "directory" if info.attributes & win.DIRECTORY else "file"
+        seen.append(kind)
+        if kind == failure:
+            raise denied()
+        real(handle)
+
+    monkeypatch.setattr(win.api(), "flush", fail_selected)
     with pytest.raises(OSError):
         store.publish_sync([ref], origin=origin(), disposition="retain")
+    assert failure in seen
+    if failure == "directory":
+        assert "file" in seen  # The file flush succeeded independently.
+    assert not store._checkpoints
     with pytest.raises(MediaRefusal):
         store.resolve_ref(ref)
     monkeypatch.setattr(win.api(), "flush", real)
@@ -233,7 +252,7 @@ def test_native_real_unprivileged_junction_refused_and_no_handles_leak(tmp_path,
         link.rmdir()
     junction(link, outside)
     try:
-        with pytest.raises(PermissionError):
+        with pytest.raises(MediaRefusal):
             SessionMediaStore(root, "session1")
     finally:
         link.rmdir()
@@ -250,7 +269,7 @@ def test_native_permissive_dacl_is_not_silently_repaired(tmp_path, target):
     path = root if target == "root" else root / "owner.json"
     result = subprocess.run(["icacls", str(path), "/grant", "*S-1-1-0:(R)"], capture_output=True, check=False)
     assert result.returncode == 0, result.stderr.decode()
-    with pytest.raises(PermissionError):
+    with pytest.raises(MediaRefusal):
         SessionMediaStore(root, "session1")
     shutil.rmtree(root)
 
@@ -323,7 +342,7 @@ def test_native_private_file_hardlinks_and_existing_writers_refused(store):
     asset = store.root / "assets" / ref["sha256"]
     alias = store.root / "hardlink"
     os.link(asset, alias)
-    with pytest.raises(PermissionError):
+    with pytest.raises(MediaRefusal):
         store.resolve_ref(ref, committed=False)
     alias.unlink()
     with asset.open("r+b"), pytest.raises(PermissionError):
@@ -369,7 +388,7 @@ def test_native_control_file_junctions_refused(tmp_path, target):
     link.unlink()
     junction(link, outside)
     try:
-        with pytest.raises(PermissionError):
+        with pytest.raises(MediaRefusal):
             SessionMediaStore(root, "session1")
     finally:
         link.rmdir()
@@ -387,7 +406,7 @@ def test_native_published_asset_junction_refused(store, tmp_path):
     asset.unlink()
     junction(asset, outside)
     try:
-        with pytest.raises(PermissionError):
+        with pytest.raises(MediaRefusal):
             store.resolve_ref(ref, committed=False)
     finally:
         asset.rmdir()
@@ -424,9 +443,25 @@ def test_native_ack_flush_failure_never_retires_staging(store, monkeypatch, fail
         with pytest.raises(OSError):
             store.acknowledge_checkpoint({"refs": [ref]})
     else:
-        monkeypatch.setattr(win.api(), "flush", lambda handle: (_ for _ in ()).throw(denied()))
-        with pytest.raises(OSError):
-            store.acknowledge_checkpoint({"refs": [ref]})
+        rows = [{"role": "tool", "metadata": {MEDIA_NAMESPACE: {"refs": [ref]}}}]
+        (store.root.parent / "transcript.jsonl").write_text(json.dumps(rows[0]) + "\n")
+        store.checkpoint_verifier = verified_checkpoint_refs
+        real, seen = win.api().flush, []
+
+        def fail_canonical(handle):
+            path = win.api().final(handle)
+            seen.append(path.name)
+            if path.name == "transcript.jsonl":
+                raise denied()
+            real(handle)
+
+        monkeypatch.setattr(win.api(), "flush", fail_canonical)
+        with pytest.raises(CheckpointRefused):
+            receipt = acknowledge_legacy_checkpoint(
+                store.root.parent, session_id="session1", expected_messages=rows)
+            store.acknowledge_checkpoint(receipt)
+        assert "transcript.jsonl" in seen
+    assert store._checkpoints == {}
     assert list((store.root / "staging").glob("*.bin"))
     with pytest.raises(MediaRefusal):
         store.resolve_ref(ref)
@@ -437,7 +472,7 @@ def test_native_acl_change_during_lifetime_refuses_mutation(store):
     result = subprocess.run(["icacls", str(store.root / "staging"), "/grant", "*S-1-1-0:(R)"],
                             capture_output=True, check=False)
     assert result.returncode == 0, result.stderr.decode()
-    with pytest.raises(PermissionError):
+    with pytest.raises(MediaRefusal):
         ingest(store)
 
 
@@ -446,7 +481,7 @@ def test_native_foreign_owner_check_uses_real_security_descriptor(store, monkeyp
     # Observe the real owner SID from the live descriptor against a different
     # expected token user. No owner/DACL changes or elevated rights are needed.
     monkeypatch.setattr(win.api(), "sid", "S-1-5-21-1-2-3-9999")
-    with pytest.raises(PermissionError, match="owned by"):
+    with pytest.raises(MediaRefusal, match="owned by"):
         store._root.check()
 
 
@@ -470,11 +505,14 @@ def test_native_extended_long_path_roundtrip_and_cleanup(tmp_path):
 
 @native
 @pytest.mark.parametrize("error", [ValueError, KeyboardInterrupt])
-def test_native_fdopen_failure_releases_handle(store, monkeypatch, error):
+@pytest.mark.parametrize("already_closed", [False, True])
+def test_native_fdopen_failure_releases_handle(store, monkeypatch, error, already_closed):
     directory = store._dirs["staging"]
     fd = win.media_os.open("probe.bin", os.O_RDWR | os.O_CREAT | os.O_EXCL, dir_fd=directory)
 
     def fail(*args, **kwargs):
+        if already_closed:
+            os.close(fd)  # io.open can close its FileIO during failed wrapping.
         raise error("synthetic stream construction failure")
 
     monkeypatch.setattr(win.os, "fdopen", fail)
@@ -489,13 +527,13 @@ def test_native_fdopen_failure_releases_handle(store, monkeypatch, error):
 def test_native_blocking_lock_waits_until_current_writer_releases(store):
     # Child announces readiness before its synchronous blocking LockFileEx.
     script = (
-        "import os,sys\n"
+        "import os,sys,time\n"
         "from amplifier_foundation.session import _windows_media as w\n"
         "d=w.root_directory(sys.argv[1],create=False)\n"
         "f=w.media_os.open('writer.lock',os.O_RDWR,dir_fd=d)\n"
         "print('READY',flush=True)\n"
         "w.flock.flock(f,w.flock.LOCK_EX)\n"
-        "print('LOCKED',flush=True)\n"
+        "print('LOCKED',time.time_ns(),flush=True)\n"
         "w.media_os.close(f);d.close()\n"
     )
     child = subprocess.Popen([sys.executable, "-c", script, str(store.root)],
@@ -503,10 +541,20 @@ def test_native_blocking_lock_waits_until_current_writer_releases(store):
     try:
         assert child.stdout.readline().strip() == "READY"
         assert child.poll() is None
+        lines = queue.Queue()
+        reader = threading.Thread(target=lambda: lines.put(child.stdout.readline()), daemon=True)
+        reader.start()
+        with pytest.raises(queue.Empty):
+            lines.get(timeout=0.4)  # No acquisition while the parent holds writer.lock.
+        released_after = time.time_ns()
         store.close()
+        acquired = lines.get(timeout=20).strip().split()
+        reader.join(timeout=5)
+        assert acquired[0] == "LOCKED"
+        assert int(acquired[1]) >= released_after
         out, err = child.communicate(timeout=20)
         assert child.returncode == 0, err
-        assert out.strip() == "LOCKED"
+        assert out == ""
     finally:
         if child.poll() is None:
             child.kill()
@@ -564,10 +612,22 @@ def test_native_already_open_source_is_copied_without_path_reopen(store, tmp_pat
     source = tmp_path / "source.png"
     source.write_bytes(pixels())
     with source.open("rb") as stream:
-        def no_reopen(*args, **kwargs):
-            raise AssertionError("source pathname must not be reopened")
-        monkeypatch.setattr(Path, "open", no_reopen)
+        real_native, seen = win.api().open, []
+
+        def no_source_reopen(path, *args, **kwargs):
+            assert not win.same_path(path, source), "source pathname must not be reopened"
+            seen.append(str(path))
+            return real_native(path, *args, **kwargs)
+
+        monkeypatch.setattr(win.api(), "open", no_source_reopen)
+        # The opened source is the authority; every actual native pathname open
+        # is guarded, rather than just Path.open (unused by this adapter).
+        assert stream.tell() == 0
         ref = ingest(store, stream)
+        assert stream.tell() == len(pixels())
+        assert seen  # The guard really observed native storage opens.
+        with store.resolve_ref(ref, committed=False) as copied:
+            assert copied.read() == pixels()
     assert ref["sha256"] == hashlib.sha256(pixels()).hexdigest()
 
 
@@ -621,6 +681,12 @@ def test_native_environment_records_real_token_and_os():
                                                   C.sizeof(elevation), C.byref(returned)))
     finally:
         win.api().close(token)
+    assert returned.value == C.sizeof(elevation)
+    assert elevation.value in {0, 1}
+    assert os.name == "nt" and sys.getwindowsversion().major == 10
+    assert sys.getwindowsversion().build >= 22000  # Real Windows 11/Server qualification.
+    assert win.api().sid.startswith("S-1-")  # Includes Entra ID S-1-12 accounts.
+    assert win.api().sid == win.api().token_user()
     print("WINDOWS_QUALIFICATION", sys.version, sys.getwindowsversion(),
           "TokenIsElevated", elevation.value)
 
@@ -638,3 +704,144 @@ def test_native_snapshots_and_ack_spools_are_private_in_permissive_temp(store, t
         assert stream.read() == pixels()
     store.acknowledge_checkpoint({"refs": [ref]})
     assert not list(tmp_path.glob(".amp-media-*.tmp"))
+
+
+@native
+def test_native_short_temp_alias_supports_snapshot_publish_and_canonical_ack(tmp_path, monkeypatch):
+    directory = tmp_path / "longtempdirname"
+    directory.mkdir()
+    short = C.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+    short.restype, short.argtypes = win.DWORD, [C.c_wchar_p, C.c_wchar_p, win.DWORD]
+    buffer = C.create_unicode_buffer(32768)
+    assert short(str(directory), buffer, len(buffer))
+    if buffer.value.casefold() == str(directory).casefold():
+        pytest.skip("NTFS 8.3 name creation disabled on this volume")
+    assert "~" in buffer.value
+    monkeypatch.setattr(win.tempfile, "gettempdir", lambda: buffer.value)
+    with win.temporary_files.TemporaryFile() as scratch:
+        scratch.write(b"private scratch")
+        scratch.seek(0)
+        assert scratch.read() == b"private scratch"
+        # Delete-on-close scratch has no surviving directory link; validate the
+        # real protected DACL, not the canonical single-link-file predicate.
+        win.api().private(win.handle(scratch.fileno()))
+    store = SessionMediaStore(tmp_path / "session" / "media", "session1",
+                              checkpoint_verifier=verified_checkpoint_refs)
+    try:
+        ref = ingest(store)
+        with store.resolve_ref(ref, committed=False) as snapshot:
+            assert snapshot.read() == pixels()
+        assert store.publish_sync([ref], origin=origin(), disposition="retain")["refs"] == [ref]
+        rows = [{"role": "tool", "metadata": {MEDIA_NAMESPACE: {"refs": [ref]}}}]
+        (store.root.parent / "transcript.jsonl").write_text(json.dumps(rows[0]) + "\n")
+        receipt = acknowledge_legacy_checkpoint(
+            store.root.parent, session_id="session1", expected_messages=rows)
+        assert store.acknowledge_checkpoint(receipt)["state"] == "committed"
+        with store.resolve_ref(ref) as snapshot:
+            assert snapshot.read() == pixels()
+    finally:
+        store.close()
+    assert not list(directory.iterdir())
+    print("SHORT_TEMP_ALIAS", buffer.value, "->", directory)
+
+
+@native
+def test_native_short_temp_alias_does_not_hide_junction(tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "tempjunction"
+    junction(link, target)
+    monkeypatch.setattr(win.tempfile, "gettempdir", lambda: str(link))
+    try:
+        with pytest.raises(MediaRefusal):
+            win.temporary_files.TemporaryFile()
+    finally:
+        link.rmdir()
+    assert not list(target.iterdir())
+
+
+@native
+@pytest.mark.parametrize("writable", [False, True])
+def test_native_primary_allows_concurrent_readers_but_excludes_writers(tmp_path, writable):
+    session = tmp_path / "session"
+    session.mkdir()
+    path = session / "transcript.jsonl"
+    data = b'{"role":"user","content":"saved"}\n'
+    path.write_bytes(data)
+    with win.primary(session, writable=writable) as (stream, directories):
+        assert path.read_bytes() == data  # Ordinary in-process open(..., 'rb').
+        result = subprocess.run(
+            [sys.executable, "-c", "import pathlib,sys;sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())",
+             str(path)], capture_output=True, check=False, timeout=20)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == data
+        with pytest.raises(PermissionError), path.open("r+b"):
+            pass
+        replacement = session / "replacement"
+        replacement.write_bytes(data)
+        with pytest.raises(PermissionError):
+            replacement.replace(path)
+        assert stream.read() == data
+        if writable:
+            win.flush_checkpoint(stream.fileno(), directories)
+    # Qualify the exact ACK/verify handle modes, not a new receipt after deliberate
+    # mutation attempts. Real receipt/primary binding is exercised independently
+    # by the lifecycle, canonical-flush-fault and short-temp-alias regressions.
+    assert path.read_bytes() == data
+
+
+@native
+@pytest.mark.parametrize("control", ["owner", "records", "origins"])
+def test_native_observer_does_not_block_control_record_replacement(store, control):
+    ref = ingest(store)
+    from amplifier_foundation.session.media import _key
+    directory = store._root if control == "owner" else store._dirs[control]
+    name = ("owner.json" if control == "owner" else
+            _key(ref if control == "records" else origin()) + ".json")
+    observer = SessionMediaStore(store.root, "session1", read_only=True)
+    observer_directory = observer._root if control == "owner" else observer._dirs[control]
+    fd = win.media_os.open(name, os.O_RDONLY, dir_fd=observer_directory)
+    try:
+        old = json.loads(os.read(fd, 65536))
+        new = {**old, "replacement_probe": True}
+        store._write(directory, name, new)  # Must not hit WinError 32.
+        assert store._read(directory, name) == new
+        os.lseek(fd, 0, 0)
+        assert json.loads(os.read(fd, 65536)) == old  # Old object remains readable.
+        store._write(directory, name, old)
+    finally:
+        os.close(fd)
+        observer.close()
+
+
+@native
+def test_native_case_variant_ancestors_allow_store_and_checkpoint(tmp_path):
+    session = tmp_path / "CaseVariantParent" / "session"
+    root = session / "media"
+    initial = SessionMediaStore(root, "session1")
+    initial.close()
+    variant = str(root.parent).swapcase() + "\\media"  # Owned leaf remains exact.
+    store = SessionMediaStore(variant, "session1", checkpoint_verifier=verified_checkpoint_refs)
+    try:
+        ref = ingest(store)
+        store.publish_sync([ref], origin=origin(), disposition="retain")
+        rows = [{"role": "tool", "metadata": {MEDIA_NAMESPACE: {"refs": [ref]}}}]
+        (session / "transcript.jsonl").write_text(json.dumps(rows[0]) + "\n")
+        receipt = acknowledge_legacy_checkpoint(
+            str(session).swapcase(), session_id="session1", expected_messages=rows)
+        assert store.acknowledge_checkpoint(receipt)["state"] == "committed"
+        with store.resolve_ref(ref) as snapshot:
+            assert snapshot.read() == pixels()
+    finally:
+        store.close()
+    with pytest.raises(MediaRefusal, match="alias"):
+        SessionMediaStore(str(session) + "\\MEDIA", "session1")
+
+
+@native
+def test_native_primary_unicode_failure_is_checkpoint_refusal(tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise UnicodeError("synthetic native Unicode conversion failure")
+    monkeypatch.setattr(win, "_directory", fail)
+    with pytest.raises(CheckpointRefused, match="could not be verified"), win.primary(tmp_path):
+        pass

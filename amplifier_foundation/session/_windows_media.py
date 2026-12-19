@@ -80,7 +80,7 @@ def component(name):
             or any(c in name for c in '<>:"/\\|?*')
             or any(ord(c) < 32 for c in name)
             or _RESERVED.fullmatch(name.split(".")[0])):
-        raise ValueError("Unsafe Windows media path component")
+        raise refusal("Unsafe Windows media path component")
     return name
 
 
@@ -93,12 +93,12 @@ def disk_path(value):
     raw = os.fspath(value).replace("/", "\\")
     raw = raw.removeprefix("\\\\?\\")
     if not re.match(r"^[A-Za-z]:\\", raw):
-        raise ValueError("Windows media requires an absolute local NTFS disk path")
+        raise refusal("Windows media requires an absolute local NTFS disk path")
     for part in raw[3:].rstrip("\\").split("\\"):
         if part:
             component(part)
         elif len(raw) > 3:
-            raise ValueError("Empty Windows media path component")
+            raise refusal("Empty Windows media path component")
     return PureWindowsPath(raw[0].upper() + raw[1:])
 
 
@@ -108,6 +108,22 @@ def native(path):
 
 def spelling(path):
     return tuple(disk_path(path).parts)
+
+
+def same_path(actual, expected, *, exact_leaf=True):
+    """Ancestors use Windows case semantics; private leaves retain exact spelling.
+
+    This does not accept 8.3 aliases: folding case never expands a short name.
+    """
+    left, right = spelling(actual), spelling(expected)
+    return (tuple(p.casefold() for p in left) == tuple(p.casefold() for p in right)
+            and (not exact_leaf or left[-1] == right[-1]))
+
+
+def refusal(message):
+    # Lazy import: media.py selects this adapter before defining MediaRefusal.
+    from .media import MediaRefusal
+    return MediaRefusal(message)
 
 
 def identity(info):
@@ -128,6 +144,7 @@ class API:
             "GetCurrentProcess": (HANDLE, []),
             "GetFileInformationByHandle": (BOOL, [HANDLE, C.POINTER(FILE_INFO)]),
             "GetFinalPathNameByHandleW": (DWORD, [HANDLE, C.c_wchar_p, DWORD, DWORD]),
+            "GetLongPathNameW": (DWORD, [C.c_wchar_p, C.c_wchar_p, DWORD]),
             "GetVolumeInformationByHandleW": (BOOL, [HANDLE, C.c_wchar_p, DWORD, PVOID, PVOID, PVOID, C.c_wchar_p, DWORD]),
             "GetDriveTypeW": (DWORD, [C.c_wchar_p]),
             "GetDiskFreeSpaceExW": (BOOL, [C.c_wchar_p, C.POINTER(C.c_uint64), PVOID, PVOID]),
@@ -216,10 +233,10 @@ class API:
             control, revision = WORD(), DWORD()
             self.ok(self.GetSecurityDescriptorControl(descriptor, C.byref(control), C.byref(revision)))
             if self.sid_text(owner) != self.sid or not dacl or not control.value & 4:
-                raise PermissionError("Media object is not owned by the current user")
+                raise refusal("Media object is not owned by the current user")
             # Private media uses a protected DACL, not mode-bit approximations.
             if not control.value & 0x1000:
-                raise PermissionError("Media object DACL is not protected")
+                raise refusal("Media object DACL is not protected")
             info = ACL_INFO()
             self.ok(self.GetAclInformation(dacl, C.byref(info), C.sizeof(info), 2))
             for index in range(info.count):
@@ -227,25 +244,25 @@ class API:
                 self.ok(self.GetAce(dacl, index, C.byref(pointer)))
                 ace = C.cast(pointer, C.POINTER(ACE)).contents
                 if ace.kind not in {0, 1} or ace.flags & ~0x1F or ace.size < C.sizeof(ACE) + 8:
-                    raise PermissionError("Unsupported media security ACE")
+                    raise refusal("Unsupported media security ACE")
                 sid = pointer.value + C.sizeof(ACE)
                 count = BYTE.from_address(sid + 1).value
                 if ace.size != C.sizeof(ACE) + 8 + 4 * count:
-                    raise PermissionError("Unsupported media SID layout")
+                    raise refusal("Unsupported media SID layout")
                 principal = self.sid_text(PVOID(sid))
                 if ace.kind == 0 and ace.mask and principal not in {self.sid, "S-1-5-18"}:
-                    raise PermissionError("Media DACL grants foreign access")
+                    raise refusal("Media DACL grants foreign access")
         finally:
             self.LocalFree(descriptor)
 
     def info(self, handle, *, directory):
         if self.GetFileType(handle) != 1:
-            raise PermissionError("Media object is not a disk object")
+            raise refusal("Media object is not a disk object")
         info = FILE_INFO()
         self.ok(self.GetFileInformationByHandle(handle, C.byref(info)))
         if (info.attributes & REPARSE or bool(info.attributes & DIRECTORY) != directory
                 or not directory and info.links != 1):
-            raise PermissionError("Media object is reparse, hardlinked, or the wrong type")
+            raise refusal("Media object is reparse, hardlinked, or the wrong type")
         return info
 
     def final(self, handle):
@@ -265,10 +282,10 @@ class API:
         text = C.create_unicode_buffer(component(name))
         length = len(name.encode("utf-16-le"))
         if length > 65532:
-            raise ValueError("Windows media component is too long")
+            raise refusal("Windows media component is too long")
         string = UNICODE_STRING(length, length + 2, C.cast(text, PVOID))
         attributes = OBJECT_ATTRIBUTES(
-            C.sizeof(OBJECT_ATTRIBUTES), parent, C.pointer(string), 0x1000,
+            C.sizeof(OBJECT_ATTRIBUTES), parent, C.pointer(string), 0x1040,
             security.descriptor if create else None, None,
         )
         opened, status = HANDLE(), IO_STATUS_BLOCK()
@@ -279,7 +296,7 @@ class API:
         )  # FILE_CREATE/OPEN, SYNCHRONOUS_IO_NONALERT, DIRECTORY/NON_DIRECTORY.
         if result < 0:
             if result & 0xFFFFFFFF in {0xC000050B, 0xC0000279, 0xC00000BA, 0xC0000103}:
-                raise PermissionError("Media path is reparse or the wrong object type")
+                raise refusal("Media path is reparse or the wrong object type")
             raise C.WinError(self.RtlNtStatusToDosError(result))
         if result == 0x103:
             if opened.value:
@@ -288,12 +305,12 @@ class API:
         return opened.value
 
     def open(self, path, *, directory=False, write=False, create=False,
-             delete=False, shared_write=True, private=False, parent=None):
+             delete=False, shared_write=True, shared_delete=False, private=False, parent=None):
         # TRAVERSE participates in directory sharing checks; attributes alone do not.
         access = 0x20080 | (0x20 if directory else READ)
         access |= WRITE if write else 0
         access |= DELETE if delete else 0
-        share = 3 if shared_write else 1  # Never share DELETE.
+        share = (3 if shared_write else 1) | (4 if shared_delete else 0)
         with self.private_security(directory=directory) as security:
             if parent is None:
                 handle = self.CreateFileW(native(path), access, share,
@@ -307,8 +324,8 @@ class API:
             raise C.WinError(error)
         try:
             self.info(handle, directory=directory)
-            if spelling(self.final(handle)) != spelling(path):
-                raise PermissionError("Media path has a canonical namespace alias")
+            if not same_path(self.final(handle), path, exact_leaf=private or not directory):
+                raise refusal("Media path has a canonical namespace alias")
             if private:
                 self.private(handle)
             return handle
@@ -324,7 +341,7 @@ class API:
         self.ok(self.GetVolumeInformationByHandleW(
             handle, None, 0, None, None, None, filesystem, len(filesystem)))
         if filesystem.value != "NTFS":
-            raise PermissionError("Session media durability requires NTFS")
+            raise refusal("Session media durability requires NTFS")
 
     def rename(self, handle, destination):
         # Native sibling rename avoids the Win32 wrapper reopening an absolute
@@ -383,12 +400,13 @@ class Directory:
 
     def check(self):
         if self.closed:
-            raise ValueError("Closed Windows media directory")
+            raise refusal("Closed Windows media directory")
         if self.parent:
             self.parent.check()
         current = api().info(self.handle, directory=True)
-        if identity(current) != identity(self.info) or spelling(api().final(self.handle)) != spelling(self.path):
-            raise PermissionError("Media directory changed")
+        if identity(current) != identity(self.info) or not same_path(
+                api().final(self.handle), self.path, exact_leaf=self.private):
+            raise refusal("Media directory changed")
         if self.private:
             api().private(self.handle)
 
@@ -421,7 +439,7 @@ def _directory(path, *, parent=None, create=False, private=False, writable=False
             opened = api().open(path, directory=True, write=writable, private=private,
                                 parent=parent_handle)
     try:
-        result = Directory(path, opened, api().info(opened, directory=True),
+        result = Directory(api().final(opened), opened, api().info(opened, directory=True),
                            parent, owns_parent, private=private or made)
         if made:
             # Neither this newly created object nor its mutated parent may skip a flush.
@@ -438,9 +456,9 @@ def _directory(path, *, parent=None, create=False, private=False, writable=False
 def root_directory(root, *, create=True):
     path = disk_path(root)
     if path == PureWindowsPath(path.anchor):
-        raise ValueError("Media root cannot be a volume root")
+        raise refusal("Media root cannot be a volume root")
     if api().GetDriveTypeW(str(path.anchor)) != 3:
-        raise PermissionError("Media storage requires local fixed NTFS")
+        raise refusal("Media storage requires local fixed NTFS")
     parent = None
     try:
         chain = [*reversed(path.parents), path]
@@ -472,7 +490,7 @@ def flush_directory(directory):
                           parent=directory.parent.handle if directory.parent else None)
     try:
         if identity(api().info(reopened, directory=True)) != identity(directory.info):
-            raise PermissionError("Directory identity changed before flush")
+            raise refusal("Directory identity changed before flush")
         api().flush(reopened)
     finally:
         api().close(reopened)
@@ -510,15 +528,19 @@ class MediaOS:
         create = bool(flags & os.O_CREAT)
         exclusive = bool(flags & os.O_EXCL)
         write = bool(flags & (os.O_RDWR | os.O_WRONLY))
-        # Reads forbid concurrent writers; lock files must permit competing opens.
+        # Control records are atomic replace targets. Readers pin the old object
+        # but must not block a writer's rename; directories/assets/stages do not
+        # share DELETE. In-place writers remain excluded by read opens.
         lock = name == "writer.lock"
+        control = not write and (dir_fd.path.name in {"records", "origins"} or name == "owner.json")
         try:
             opened = api().open(path, write=write, create=create, private=True,
-                                shared_write=write or lock, parent=dir_fd.handle)
+                                shared_write=write or lock, shared_delete=control, parent=dir_fd.handle)
         except FileExistsError:
             if exclusive or not create:
                 raise
             opened = api().open(path, write=write, private=True, shared_write=write or lock,
+                                shared_delete=control,
                                 parent=dir_fd.handle)
         else:
             if lock and create:
@@ -534,7 +556,14 @@ class MediaOS:
         try:
             return os.fdopen(fd, *args, **kwargs)
         except BaseException:
-            os.close(fd)
+            # io.open may already own (and close) the raw descriptor when stream
+            # construction fails. Never mask the original error with EBADF.
+            try:
+                os.fstat(fd)
+            except OSError:
+                pass
+            else:
+                os.close(fd)
             raise
 
     def close(self, fd):
@@ -567,7 +596,7 @@ class MediaOS:
         else:
             api().close(existing)
         if src_dir_fd is not dst_dir_fd:
-            raise ValueError("Windows media replacement requires the same pinned directory")
+            raise refusal("Windows media replacement requires the same pinned directory")
         opened = api().open(path, write=True, delete=True, private=True, shared_write=False,
                             parent=src_dir_fd.handle)
         try:
@@ -640,8 +669,16 @@ class TemporaryFiles:
         No pathname is reopened and observers never mutate the media subtree.
         """
         if mode != "w+b":
-            raise ValueError("Private media scratch requires binary update mode")
-        path = disk_path(tempfile.gettempdir())
+            raise refusal("Private media scratch requires binary update mode")
+        # Expand only the system scratch spelling, NOT arbitrary media paths.
+        # GetLongPathNameW retains lexical junction components, so the subsequent
+        # pinned NOFOLLOW walk still rejects every reparse, including ancestors.
+        raw = disk_path(tempfile.gettempdir())
+        buffer = C.create_unicode_buffer(32768)
+        length = api().GetLongPathNameW(native(raw), buffer, len(buffer))
+        if not length or length >= len(buffer):
+            raise refusal("Cannot establish canonical Windows scratch directory")
+        path = disk_path(buffer.value)
         directories, stream = [], None
         try:
             for part in [*reversed(path.parents), path]:
@@ -688,12 +725,13 @@ def _check_pending(directory, pending):
 def primary(session_dir, *, writable=False, filename="transcript.jsonl", pending=True):
     """Pin canonical checkpoint and lexical ancestors without requiring media ACLs."""
     from .checkpoint import CheckpointRefused
+    from .media import MediaRefusal
 
     try:
         path = disk_path(session_dir)
     except (ValueError, UnicodeError) as exc:
         raise CheckpointRefused("Unsafe Windows canonical checkpoint path") from exc
-    directories, stream, locked = [], None, False
+    directories, stream = [], None
     try:
         if api().GetDriveTypeW(str(path.anchor)) != 3:
             raise CheckpointRefused("Canonical checkpoint requires local fixed NTFS")
@@ -704,29 +742,25 @@ def primary(session_dir, *, writable=False, filename="transcript.jsonl", pending
         api().require_ntfs(leaf.handle)
 
         _check_pending(leaf, pending)
-        opened = api().open(path / component(filename), write=writable, shared_write=False,
+        opened = api().open(leaf.path / component(filename), write=writable, shared_write=False,
                             parent=leaf.handle)
         fd = descriptor(opened, os.O_RDWR if writable else os.O_RDONLY)
         stream = media_os.fdopen(fd, "rb")
-        api().lock(handle(fd), blocking=False)
-        locked = True
+        # Share mode excludes writers and replacement in both directions.
+        # An exclusive byte-range lock here would also deny ordinary readers.
         before = identity(api().info(handle(fd), directory=False))
         yield stream, directories
         _check_pending(leaf, pending)
         leaf.check()
         if (identity(api().info(handle(fd), directory=False)) != before
-                or spelling(api().final(handle(fd))) != spelling(path / filename)):
+                or not same_path(api().final(handle(fd)), leaf.path / filename)):
             raise CheckpointRefused("Canonical primary changed during acknowledgement")
-    except OSError as exc:
+    except (OSError, UnicodeError, MediaRefusal) as exc:
         raise CheckpointRefused("Canonical checkpoint could not be verified") from exc
     finally:
         try:
             if stream is not None:
-                try:
-                    if locked:
-                        api().lock(handle(stream.fileno()), unlock=True)
-                finally:
-                    stream.close()
+                stream.close()
         finally:
             close_handles(reversed(directories))
 

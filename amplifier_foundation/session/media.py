@@ -538,7 +538,9 @@ class SessionMediaStore:
             try:
                 self._remove_stage(name)
             except OSError:
-                pass  # The original record remains authoritative.
+                if os.name == "nt":
+                    raise
+                # POSIX: the original record remains authoritative.
             return ref
         self._write(self._dirs["staging"], name + ".json", {
             "v": 1, "state": "staged", "staging": name, "origin": origin,
@@ -785,6 +787,24 @@ class SessionMediaStore:
             if saved["publication"] is not None:
                 if saved["publication"] != publication:
                     raise MediaRefusal("conflicting publication for actual media origin")
+                if os.name == "nt":
+                    # A visible replace is not proof of the parent flush. Repeat
+                    # matching record/asset barriers on every publication retry.
+                    for ref in saved["refs"]:
+                        name = _key(ref) + ".json"
+                        record = self._read(self._dirs["records"], name)
+                        if (not record or record.get("ref") != ref
+                                or record.get("state") not in {"published", "committed", "dropped"}):
+                            raise MediaRefusal("publication record is not settled")
+                        if disposition == "retain" and ref in refs:
+                            self.validate_ref(ref, committed=False, check_expiry=False)
+                            self._verify_file(ref, self._dirs["assets"], ref["sha256"])
+                            self._fsync_file(self._dirs["assets"], ref["sha256"])
+                            os.fsync(self._dirs["assets"])
+                        self._fsync_file(self._dirs["records"], name)
+                    os.fsync(self._dirs["records"])
+                    self._fsync_file(self._dirs["origins"], origin_key + ".json")
+                    os.fsync(self._dirs["origins"])
                 return {"refs": copy.deepcopy(refs if disposition == "retain" else []),
                         "publication": {"state": "published" if refs and disposition == "retain" else "dropped",
                                         "durability": "assets-only" if refs and disposition == "retain" else "none"}}
@@ -915,6 +935,11 @@ class SessionMediaStore:
         directory = self._dirs["staging"]
         try:
             if not self._owns_stage(record):
+                if os.name == "nt":
+                    # Both unlinks may have succeeded before a failed flush.
+                    # No deletion is authorized here; repeat the pinned barrier
+                    # even when the matching receipt is already absent.
+                    os.fsync(directory)
                 return
             # Only a surviving stage needs another record read. Its current
             # committed owner must still name the stage observed before the flush.
@@ -927,6 +952,8 @@ class SessionMediaStore:
                 pass  # Reconcile interruption between the two unlinks.
             self._remove_stage(name)
         except (OSError, ValueError):
+            if os.name == "nt":
+                raise
             # Leave uncertain evidence for recovery. Cleanup cannot revoke an ACK.
             return
 
