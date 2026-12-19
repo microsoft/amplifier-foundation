@@ -44,7 +44,9 @@ The receipt verifies the exact primary file identity/content and canonical rows
 after file and directory durability barriers (POSIX fsync or Windows NTFS
 FlushFileBuffers, as specified below). It refuses pending append, backup recovery, symlink or
 parent traversal, changed source, ambiguous JSON and altered/forged receipts.
-Iterators must be exhausted: a late source check can refuse after yielding a ref.
+`iter_refs()` verifies identity, stamp, and full raw-byte SHA-256 (including
+blank lines and non-ref rows) before yielding any ref; iterators must still be
+exhausted so the late post-yield source-replacement check runs.
 The store exhausts verification, flushes each referenced record and flushes their
 shared directory once before binding acceptance or retiring any staging. A failed
 record-directory flush leaves staging available for a later acknowledgement.
@@ -77,6 +79,13 @@ example C:\Users or C:\ for a standard user). Other errors still refuse.
 This explicitly scoped Windows boundary does not promise a volume-root flush
 or survival of volume failure, and does not require administrator privileges.
 POSIX file and all-ancestor fsync behavior is unchanged.
+
+Windows checkpoint stamps bind volume/file identity, size, LastWriteTime and
+CreationTime (`st_birthtime_ns`, or `st_ctime_ns` on Python 3.11). NTFS ChangeTime
+can change during background OS/filter metadata work without any content change;
+it is not a Windows checkpoint invalidation signal. Both `verify()` and exhausted
+`iter_refs()` also check the full primary SHA-256, so restored timestamps do not
+authorize changed bytes. POSIX stamps retain their existing ctime check.
 
 Only scalar `receipt.verify()` facts may be journaled; private paths, callbacks,
 seals and live receipts are not durable authority. Reopening the same media store

@@ -233,6 +233,67 @@ def test_generator_source_replacement_is_refused_at_end(tmp_path):
         next(refs)
 
 
+@pytest.mark.parametrize("changed", ["content", "blank", "non-ref"])
+def test_ref_scan_verifies_raw_bytes_before_yielding_any_ref(tmp_path, monkeypatch, changed):
+    from amplifier_foundation.session import checkpoint
+
+    ref = {"v": 1, "session_id": "session-1"}
+    rows = [{"role": "tool", "metadata": {MEDIA: {"refs": [ref]}}},
+            {"role": "user", "content": "saved"}]
+    path = tmp_path / "session"
+    raw = save(path, rows) + b" \n"
+    primary = path / "transcript.jsonl"
+    primary.write_bytes(raw)
+    receipt = ack(path, rows)
+    replacement = {
+        "content": raw.replace(b'"v": 1', b'"v": 2'),
+        "blank": raw[:-2] + b"\t\n",
+        "non-ref": raw.replace(b"saved", b"other"),
+    }[changed]
+    assert len(replacement) == len(raw) and replacement != raw
+    primary.write_bytes(replacement)
+
+    # Model an offline edit restoring every timestamp/identity stamp field.
+    monkeypatch.setattr(checkpoint, "_stamp", lambda _: receipt._source_stamp)
+    refs = receipt.iter_refs()
+    try:
+        with pytest.raises(CheckpointRefused, match="content changed"):
+            next(refs)
+    finally:
+        refs.close()
+
+
+def test_ref_scan_midscan_edit_is_refused_before_any_ref_is_yielded(tmp_path, monkeypatch):
+    from amplifier_foundation.session import checkpoint
+
+    ref = {"v": 1, "session_id": "session-1"}
+    rows = [{"role": "tool", "metadata": {MEDIA: {"refs": [ref]}}},
+            {"role": "user", "content": "x" * 300_000},  # Keep tail outside the read buffer.
+            {"role": "user", "content": "saved"}]
+    path = tmp_path / "session"
+    raw = save(path, rows)
+    primary = path / "transcript.jsonl"
+    receipt = ack(path, rows)
+    real_rows = checkpoint._rows
+
+    def edit_after_first_row(stream):
+        for index, row in enumerate(real_rows(stream)):
+            if index == 0:  # The ref row is parsed; now alter a later row in place.
+                with primary.open("r+b") as handle:
+                    handle.seek(raw.rindex(b"saved"))
+                    handle.write(b"other")
+            yield row
+
+    monkeypatch.setattr(checkpoint, "_stamp", lambda _: receipt._source_stamp)
+    monkeypatch.setattr(checkpoint, "_rows", edit_after_first_row)
+    refs = receipt.iter_refs()
+    try:
+        with pytest.raises(CheckpointRefused, match="content changed"):
+            next(refs)
+    finally:
+        refs.close()
+
+
 def test_parent_traversal_is_not_normalized_past_symlink(tmp_path):
     path = tmp_path / "session"
     rows = [{"role": "user", "content": "saved"}]
