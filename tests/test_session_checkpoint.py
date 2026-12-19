@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -231,6 +232,46 @@ def test_generator_source_replacement_is_refused_at_end(tmp_path):
     replacement.replace(path / "transcript.jsonl")
     with pytest.raises(CheckpointRefused):
         next(refs)
+
+
+@pytest.mark.parametrize("changed", ["content", "blank", "non-ref"])
+def test_ref_scan_rechecks_raw_bytes_after_initial_verification(tmp_path, monkeypatch, changed):
+    from amplifier_foundation.session import checkpoint
+
+    ref = {"v": 1, "session_id": "session-1"}
+    rows = [{"role": "tool", "metadata": {MEDIA: {"refs": [ref]}}},
+            {"role": "user", "content": "saved"}]
+    path = tmp_path / "session"
+    raw = save(path, rows) + b" \n"
+    primary = path / "transcript.jsonl"
+    primary.write_bytes(raw)
+    receipt = ack(path, rows)
+    real_primary = checkpoint._primary
+    opens = 0
+
+    @contextmanager
+    def mutate_between_scans(*args, **kwargs):
+        nonlocal opens
+        opens += 1
+        if opens == 2:
+            replacement = {
+                "content": raw.replace(b'"v": 1', b'"v": 2'),
+                "blank": raw[:-2] + b"\t\n",
+                "non-ref": raw.replace(b"saved", b"other"),
+            }[changed]
+            assert len(replacement) == len(raw) and replacement != raw
+            primary.write_bytes(replacement)
+        with real_primary(*args, **kwargs) as opened:
+            yield opened
+
+    # Model an offline edit restoring every timestamp/identity stamp field.
+    monkeypatch.setattr(checkpoint, "_stamp", lambda _: receipt._source_stamp)
+    monkeypatch.setattr(checkpoint, "_primary", mutate_between_scans)
+    refs = receipt.iter_refs()
+    assert next(refs) == ({**ref, "v": 2} if changed == "content" else ref)
+    with pytest.raises(CheckpointRefused, match="content changed"):
+        list(refs)
+    assert opens == 2  # Initial verify succeeded; the second scan caught the edit.
 
 
 def test_parent_traversal_is_not_normalized_past_symlink(tmp_path):

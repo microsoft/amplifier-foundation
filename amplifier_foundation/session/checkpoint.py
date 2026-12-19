@@ -43,6 +43,14 @@ class CheckpointRefused(ValueError):
 
 
 def _stamp(info: os.stat_result) -> tuple[int, ...]:
+    if os.name == "nt":
+        # NTFS ChangeTime can move on untouched files (OS/filter metadata work).
+        # Bind CreationTime + LastWriteTime and full SHA-256 instead. Python 3.11
+        # exposed CreationTime as ctime; 3.12+ provides birthtime explicitly.
+        return (
+            info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            getattr(info, "st_birthtime_ns", info.st_ctime_ns),
+        )
     return (
         info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
     )
@@ -225,7 +233,11 @@ class LegacyCheckpointReceipt:
         with _primary(self._session_dir) as (stream, _):
             if _stamp(os.fstat(stream.fileno())) != self._source_stamp:
                 raise CheckpointRefused("Canonical checkpoint source changed")
-            for message in _messages(stream):
+            digest = hashlib.sha256()
+            for raw, message in _rows(stream):
+                digest.update(raw)
+                if message is None:
+                    continue
                 metadata = message.get("metadata")
                 envelope = metadata.get(_MEDIA) if isinstance(metadata, dict) else None
                 refs = envelope.get("refs") if isinstance(envelope, dict) else None
@@ -236,6 +248,8 @@ class LegacyCheckpointReceipt:
                         yield item
             if _stamp(os.fstat(stream.fileno())) != self._source_stamp:
                 raise CheckpointRefused("Canonical checkpoint source changed")
+            if digest.hexdigest() != self.sha256:
+                raise CheckpointRefused("Canonical checkpoint content changed")
 
 
 def verified_checkpoint_refs(receipt: LegacyCheckpointReceipt) -> Iterator[dict[str, Any]]:

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
@@ -32,6 +33,58 @@ from amplifier_foundation.session.media import (
 )
 
 native = pytest.mark.skipif(os.name != "nt", reason="Native Windows local NTFS qualification")
+
+
+@pytest.mark.parametrize("platform,has_birthtime,expected", [
+    ("nt", True, 5), ("nt", False, 6), ("posix", True, 6), ("posix", False, 6),
+])
+def test_checkpoint_stamp_uses_platform_timestamp(monkeypatch, platform, has_birthtime, expected):
+    from amplifier_foundation.session import checkpoint
+
+    info = SimpleNamespace(st_dev=1, st_ino=2, st_size=3, st_mtime_ns=4, st_ctime_ns=6)
+    if has_birthtime:
+        info.st_birthtime_ns = 5
+    # Replace only this module's os reference, not the process-wide os.name used
+    # by pathlib/pytest. This deterministic test runs on POSIX and Windows.
+    monkeypatch.setattr(checkpoint, "os", SimpleNamespace(name=platform))
+    assert checkpoint._stamp(info) == (1, 2, 3, 4, expected)
+
+
+@pytest.mark.parametrize("changed", ["content", "blank"])
+def test_checkpoint_ref_scan_hashes_bytes_even_with_unchanged_stamp(monkeypatch, changed):
+    from amplifier_foundation.session import checkpoint
+
+    ref = {"v": 1}
+    raw = (json.dumps({"role": "tool", "metadata": {MEDIA_NAMESPACE: {"refs": [ref]}}})
+           + "\n \n").encode()
+    altered = (raw.replace(b'"v": 1', b'"v": 2') if changed == "content"
+               else raw[:-2] + b"\t\n")
+    assert len(raw) == len(altered) and raw != altered
+    stamp = (1, 2, len(raw), 4, 5)
+    receipt = checkpoint.LegacyCheckpointReceipt(
+        "session1", len(raw), 1, hashlib.sha256(raw).hexdigest(),
+        Path("session"), stamp, checkpoint._SEAL, "",
+    )
+    object.__setattr__(receipt, "_attestation", checkpoint._attest(receipt))
+    opens = 0
+
+    class Stream(io.BytesIO):
+        def fileno(self):
+            return 7
+
+    @contextmanager
+    def primary(_):
+        nonlocal opens
+        opens += 1
+        with Stream(raw if opens == 1 else altered) as stream:
+            yield stream, []
+
+    monkeypatch.setattr(checkpoint, "_primary", primary)
+    monkeypatch.setattr(checkpoint, "_stamp", lambda _: stamp)
+    monkeypatch.setattr(checkpoint, "os", SimpleNamespace(fstat=lambda _: None))
+    with pytest.raises(CheckpointRefused, match="content changed"):
+        list(receipt.iter_refs())
+    assert opens == 2  # First verify hashes the original; ref scan sees the edit.
 
 
 @pytest.mark.parametrize("path", [
@@ -301,6 +354,131 @@ def test_native_checkpoint_refuses_bad_or_changed_primary(tmp_path, mode):
         else:
             acknowledge_legacy_checkpoint(session, session_id="session1", expected_messages=rows)
     shutil.rmtree(session)
+
+
+class _FileBasicInfo(C.Structure):
+    _fields_ = [
+        ("CreationTime", C.c_int64), ("LastAccessTime", C.c_int64),
+        ("LastWriteTime", C.c_int64), ("ChangeTime", C.c_int64),
+        ("FileAttributes", C.c_uint32),
+    ]
+
+
+def _file_basic(path, **changes):
+    """Read/change native NTFS times, independently of Python's ctime mapping."""
+    kernel = C.WinDLL("kernel32", use_last_error=True)
+    get = kernel.GetFileInformationByHandleEx
+    get.restype, get.argtypes = win.BOOL, [win.HANDLE, C.c_int32, win.PVOID, win.DWORD]
+    with path.open("r+b" if changes else "rb") as stream:
+        handle = win.handle(stream.fileno())
+        if changes:
+            update = _FileBasicInfo()
+            for name, value in changes.items():
+                setattr(update, name, value)
+            # Zero-valued fields preserve their current values. No byte write,
+            # SetFileTime approximation, or application timestamp mock is used.
+            win.api().ok(win.api().SetFileInformationByHandle(
+                handle, 0, C.byref(update), C.sizeof(update)))  # FileBasicInfo
+        info = _FileBasicInfo()
+        win.api().ok(get(handle, 0, C.byref(info), C.sizeof(info)))
+        return {name: getattr(info, name) for name, _ in info._fields_}
+
+
+def _checkpoint_facts(primary):
+    from amplifier_foundation.session.checkpoint import _stamp
+
+    with primary.open("rb") as stream:
+        return _stamp(os.fstat(stream.fileno())), hashlib.sha256(stream.read()).hexdigest()
+
+
+def _fresh_checkpoint(session):
+    session.mkdir()
+    ref = {"v": 1, "provenance": {"id": "call1"}}
+    rows = [{"role": "tool", "content": "saved",
+             "metadata": {MEDIA_NAMESPACE: {"refs": [ref]}}}]
+    raw = (json.dumps(rows[0]) + "\n").encode()
+    primary = session / "transcript.jsonl"
+    primary.write_bytes(raw)
+    receipt = acknowledge_legacy_checkpoint(session, session_id="session1", expected_messages=rows)
+    return primary, raw, ref, receipt
+
+
+@native
+def test_native_checkpoint_changetime_only_does_not_invalidate(tmp_path):
+    primary, _, ref, receipt = _fresh_checkpoint(tmp_path / "session")
+    before = _file_basic(primary)
+    facts = _checkpoint_facts(primary)
+    assert receipt.verify()["message_count"] == 1
+    assert list(receipt.iter_refs()) == [ref]
+    _file_basic(primary, ChangeTime=before["ChangeTime"] + 10_000_000)
+    after = _file_basic(primary)
+    assert after["ChangeTime"] != before["ChangeTime"]
+    assert after["CreationTime"] == before["CreationTime"]
+    assert after["LastWriteTime"] == before["LastWriteTime"]
+    # Identity, size, LastWriteTime, CreationTime and every byte stay identical.
+    assert _checkpoint_facts(primary) == facts
+    assert receipt.verify()["message_count"] == 1
+    assert list(receipt.iter_refs()) == [ref]
+    print("CHANGETIME_ONLY_PASS", before["ChangeTime"], "->", after["ChangeTime"],
+          "UNCHANGED_STAMP_AND_SHA256", facts)
+
+
+@native
+@pytest.mark.parametrize("change", [
+    "content", "size", "mtime", "birthtime", "replacement", "content-restored-times",
+])
+def test_native_checkpoint_still_refuses_actual_changes(tmp_path, change):
+    primary, raw, _, receipt = _fresh_checkpoint(tmp_path / "session")
+    before = _file_basic(primary)
+    stamp, digest = _checkpoint_facts(primary)
+    assert receipt.verify()["message_count"] == 1
+    if change in {"content", "content-restored-times"}:
+        primary.write_bytes(raw.replace(b"saved", b"other"))
+    elif change == "size":
+        primary.write_bytes(raw + b"\n")
+    elif change in {"mtime", "birthtime"}:
+        name = "LastWriteTime" if change == "mtime" else "CreationTime"
+        _file_basic(primary, **{name: before[name] + 10_000_000})
+    elif change == "replacement":
+        replacement = primary.with_name("replacement")
+        replacement.write_bytes(raw)
+        replacement.replace(primary)
+    if change == "content-restored-times":
+        _file_basic(primary, CreationTime=before["CreationTime"],
+                    LastWriteTime=before["LastWriteTime"])
+        actual_stamp, actual_digest = _checkpoint_facts(primary)
+        assert actual_stamp == stamp
+        assert actual_digest != digest  # Full-byte check, not timestamp rejection.
+    elif change in {"mtime", "birthtime", "replacement"}:
+        actual_stamp, actual_digest = _checkpoint_facts(primary)
+        index = {"mtime": 3, "birthtime": 4, "replacement": 1}[change]
+        assert actual_stamp[index] != stamp[index]
+        assert actual_digest == digest
+    for verify in (receipt.verify, lambda: list(receipt.iter_refs())):
+        with pytest.raises(CheckpointRefused):
+            verify()
+    print("ACTUAL_CHANGE_REFUSED", change)
+
+
+@native
+def test_native_four_fresh_checkpoints_stable_over_two_seconds(tmp_path):
+    checkpoints = [_fresh_checkpoint(tmp_path / f"session{index}") for index in range(4)]
+    initial = [_checkpoint_facts(primary) for primary, _, _, _ in checkpoints]
+    start = time.monotonic()
+    passes = 0
+    while True:
+        for primary, _, ref, receipt in checkpoints:
+            assert receipt.verify()["message_count"] == 1
+            assert list(receipt.iter_refs()) == [ref]
+        passes += 1
+        if time.monotonic() - start >= 2.1:
+            break
+        time.sleep(0.05)  # Exercise delayed metadata work, not a UI ready gate.
+    elapsed = time.monotonic() - start
+    assert [_checkpoint_facts(primary) for primary, _, _, _ in checkpoints] == initial
+    assert passes >= 2
+    print("FRESH_CHECKPOINT_STABILITY_PASS", "transcripts=4", f"seconds={elapsed:.3f}",
+          f"rounds={passes}", "false_refusals=0")
 
 
 @native
