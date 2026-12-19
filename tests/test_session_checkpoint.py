@@ -1,11 +1,11 @@
 """Synthetic legacy-save acknowledgements, independent of a new writer layout."""
 
-from pathlib import Path
 import dataclasses
 import hashlib
 import io
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -255,6 +255,37 @@ def test_ref_scan_verifies_raw_bytes_before_yielding_any_ref(tmp_path, monkeypat
 
     # Model an offline edit restoring every timestamp/identity stamp field.
     monkeypatch.setattr(checkpoint, "_stamp", lambda _: receipt._source_stamp)
+    refs = receipt.iter_refs()
+    try:
+        with pytest.raises(CheckpointRefused, match="content changed"):
+            next(refs)
+    finally:
+        refs.close()
+
+
+def test_ref_scan_midscan_edit_is_refused_before_any_ref_is_yielded(tmp_path, monkeypatch):
+    from amplifier_foundation.session import checkpoint
+
+    ref = {"v": 1, "session_id": "session-1"}
+    rows = [{"role": "tool", "metadata": {MEDIA: {"refs": [ref]}}},
+            {"role": "user", "content": "x" * 300_000},  # Keep tail outside the read buffer.
+            {"role": "user", "content": "saved"}]
+    path = tmp_path / "session"
+    raw = save(path, rows)
+    primary = path / "transcript.jsonl"
+    receipt = ack(path, rows)
+    real_rows = checkpoint._rows
+
+    def edit_after_first_row(stream):
+        for index, row in enumerate(real_rows(stream)):
+            if index == 0:  # The ref row is parsed; now alter a later row in place.
+                with primary.open("r+b") as handle:
+                    handle.seek(raw.rindex(b"saved"))
+                    handle.write(b"other")
+            yield row
+
+    monkeypatch.setattr(checkpoint, "_stamp", lambda _: receipt._source_stamp)
+    monkeypatch.setattr(checkpoint, "_rows", edit_after_first_row)
     refs = receipt.iter_refs()
     try:
         with pytest.raises(CheckpointRefused, match="content changed"):

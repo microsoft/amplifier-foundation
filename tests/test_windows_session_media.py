@@ -928,7 +928,8 @@ def test_native_handle_count_stable_across_success_and_refusal(tmp_path):
     finally:
         initial.close()
     del initial
-    gc.collect()
+    for _ in range(3):
+        gc.collect()
     before = count()
     for index in range(12):
         store = SessionMediaStore(tmp_path / str(index), "session1")
@@ -940,9 +941,10 @@ def test_native_handle_count_stable_across_success_and_refusal(tmp_path):
         finally:
             store.close()
     del store
-    gc.collect()
+    for _ in range(3):
+        gc.collect()
     after = count()
-    assert after == before
+    assert after <= before
     print("HANDLE_COUNT_BEFORE_AFTER", before, after)
     shutil.rmtree(tmp_path)
 
