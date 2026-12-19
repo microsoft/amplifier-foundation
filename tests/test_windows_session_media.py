@@ -852,7 +852,7 @@ def test_native_writer_reopen_retries_media_root_flush_after_visible_owner(tmp_p
     try:
         assert seen == ["media"] * 3
         assert paths == [win.disk_path(root / name) for name in (
-            "owner.json", "assets", "staging", "records", "origins",
+            "assets", "staging", "records", "origins",
         )] + [win.disk_path(root)]
         assert ingest(store)
     finally:
@@ -909,6 +909,25 @@ def test_native_observer_does_not_block_control_record_replacement(store, contro
         assert json.loads(os.read(fd, 65536)) == old  # Old object remains readable.
         store._write(directory, name, old)
     finally:
+        os.close(fd)
+        observer.close()
+
+
+@native
+def test_native_writer_reopen_succeeds_while_observer_holds_owner_json(tmp_path):
+    root = tmp_path / "media"
+    initial = SessionMediaStore(root, "session1")
+    initial.close()
+    observer = SessionMediaStore(root, "session1", read_only=True)
+    fd = win.media_os.open("owner.json", os.O_RDONLY, dir_fd=observer._root)
+    reopened = None
+    try:
+        assert json.loads(os.read(fd, 65536)) == {"v": 1, "session_id": "session1"}
+        reopened = SessionMediaStore(root, "session1")
+        assert ingest(reopened)
+    finally:
+        if reopened is not None:
+            reopened.close()
         os.close(fd)
         observer.close()
 

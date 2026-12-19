@@ -394,9 +394,8 @@ class SessionMediaStore:
             elif owner != {"v": 1, "session_id": self.session_id}:
                 raise MediaRefusal("media root belongs to a different session")
             if os.name == "nt" and not read_only:
-                # Visible names may survive a previous failed initialization.
-                # Reopening a writer must finish every owned-directory barrier.
-                self._fsync_file(self._root, "owner.json")
+                # Visible names may survive a previous failed initialization; owner.json
+                # bytes were flushed before replacement, so finish every owned-directory barrier.
                 for directory in self._dirs.values():
                     os.fsync(directory)
                 os.fsync(self._root)
