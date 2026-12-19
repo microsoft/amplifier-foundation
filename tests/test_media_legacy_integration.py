@@ -36,7 +36,7 @@ def new_store(root, session_id):
 def test_unqualified_platform_refuses_store_before_any_root_effect(tmp_path, monkeypatch):
     from amplifier_foundation.session import media
     unopened, uncreated = Mock(), Mock()
-    monkeypatch.setattr(media, "os", SimpleNamespace(name="nt", open=unopened, mkdir=uncreated))
+    monkeypatch.setattr(media, "os", SimpleNamespace(name="unqualified", open=unopened, mkdir=uncreated))
     root = tmp_path / "absent-store"
     with pytest.raises(media.MediaRefusal, match="qualified POSIX descriptors"):
         media.SessionMediaStore(root, "unqualified")

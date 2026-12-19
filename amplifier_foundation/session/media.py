@@ -1,7 +1,8 @@
 """Session-owned original media. Hosts own policy, origins and checkpoints.
 
 No application root selection, transcript writer or vendor wire encoding lives
-here. Durability currently requires qualified POSIX descriptors/directory fsync.
+here. Durability uses POSIX descriptors/directory fsync or native Windows NTFS
+handles with the documented session-subtree FlushFileBuffers boundary.
 """
 from __future__ import annotations
 
@@ -30,6 +31,14 @@ try:
     import fcntl
 except ImportError:  # Text/ref readers remain importable on unqualified platforms.
     fcntl = None
+
+if os.name == "nt":
+    from . import _windows_media
+    # Internal descriptor adapter only; never monkeypatch the process-wide os
+    # module. Keep every POSIX operation and the shared state machine unchanged.
+    os = _windows_media.media_os
+    fcntl = _windows_media.flock
+    tempfile = _windows_media.temporary_files
 
 MEDIA_NAMESPACE = "experimental.media.v1"
 _SESSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,220}$")
@@ -157,8 +166,20 @@ class MediaPolicy:
         return replace(self, **changes)
 
 
+def _windows_resource_byte_limit(fd: int, policy: MediaPolicy) -> int:
+    try:
+        available = _windows_media.capacity(fd)
+        if policy.max_bytes is not None:
+            available = min(available, policy.max_bytes)
+        return _positive(available, "available image storage bytes")
+    except OSError as exc:
+        raise MediaRefusal("cannot establish filesystem media resource bound") from exc
+
+
 def _resource_byte_limit(fd: int, policy: MediaPolicy) -> int:
     """Real capacity of the held destination, not a package observation quota."""
+    if os.name == "nt":
+        return _windows_resource_byte_limit(fd, policy)
     try:
         space = os.fstatvfs(fd)
         block_size = _positive(space.f_frsize, "filesystem fragment size")
@@ -215,6 +236,8 @@ def media_policy_for_root(
 
 
 def _private_file(fd: int) -> os.stat_result:
+    if os.name == "nt":
+        return _windows_media.private_file(fd)
     value = os.fstat(fd)
     if not stat.S_ISREG(value.st_mode) or value.st_nlink != 1:
         raise MediaRefusal("media descriptor is not a private regular file")
@@ -224,6 +247,8 @@ def _private_file(fd: int) -> os.stat_result:
 
 
 def _directory(parent: int, name: str, *, create: bool = True) -> int:
+    if os.name == "nt":
+        return _windows_media.child_directory(parent, name, create=create)
     if create:
         try:
             os.mkdir(name, 0o700, dir_fd=parent)
@@ -239,6 +264,8 @@ def _directory(parent: int, name: str, *, create: bool = True) -> int:
 
 
 def _root_descriptor(root: Path, *, create: bool = True) -> int:
+    if os.name == "nt":
+        return _windows_media.root_directory(root, create=create)
     if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
         raise MediaRefusal("media durability requires qualified POSIX descriptors")
     if not root.is_absolute() or ".." in root.parts or root == Path("/"):
@@ -905,6 +932,14 @@ class SessionMediaStore:
 
     @staticmethod
     def _fsync_file(directory: int, name: str) -> None:
+        if os.name == "nt":
+            fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                _private_file(fd)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            return
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         try:
             _private_file(fd)
@@ -1003,6 +1038,16 @@ class SessionMediaStore:
 
     def close(self) -> None:
         if self._closed:
+            return
+        if os.name == "nt":
+            try:
+                self.revoke()
+            finally:
+                self._closed = True
+                descriptors = [*self._dirs.values(), self._ownership, self._root]
+                self._dirs.clear()
+                self._ownership = None
+                _windows_media.close_handles(descriptors)
             return
         self.revoke()
         self._closed = True
