@@ -223,17 +223,23 @@ class LegacyCheckpointReceipt:
         return found
 
     def iter_refs(self) -> Iterator[dict[str, Any]]:
-        """Stream canonical ref data after verification, without a second ref index.
+        """Stream canonical ref data only from bytes verified against this receipt.
 
-        Exhaust the iterator to verify that no source changed during the scan.
-        Ref shape, origin, policy and asset validation remain the media owner's
-        responsibility. This method never promotes nested/stringified carriers.
+        Verifies identity, stamp, and full raw-byte SHA-256 before yielding any
+        ref; exhaust the iterator to also confirm no source replacement occurred
+        before completion. Ref shape, origin, policy and asset validation remain
+        the media owner's responsibility. This method never promotes
+        nested/stringified carriers.
         """
-        self.verify()
+        if (self._seal is not _SEAL
+                or not hmac.compare_digest(self._attestation, _attest(self))):
+            raise CheckpointRefused("Not a local canonical checkpoint acknowledgement")
         with _primary(self._session_dir) as (stream, _):
-            if _stamp(os.fstat(stream.fileno())) != self._source_stamp:
+            before = _stamp(os.fstat(stream.fileno()))
+            if before != self._source_stamp:
                 raise CheckpointRefused("Canonical checkpoint source changed")
             digest = hashlib.sha256()
+            verified_refs: list[dict[str, Any]] = []
             for raw, message in _rows(stream):
                 digest.update(raw)
                 if message is None:
@@ -245,11 +251,14 @@ class LegacyCheckpointReceipt:
                     for item in refs:
                         if not isinstance(item, dict):
                             raise CheckpointRefused("Invalid canonical media reference")
-                        yield item
-            if _stamp(os.fstat(stream.fileno())) != self._source_stamp:
+                        verified_refs.append(item)
+            if _stamp(os.fstat(stream.fileno())) != before:
                 raise CheckpointRefused("Canonical checkpoint source changed")
             if digest.hexdigest() != self.sha256:
                 raise CheckpointRefused("Canonical checkpoint content changed")
+            yield from verified_refs
+            if _stamp(os.fstat(stream.fileno())) != before:
+                raise CheckpointRefused("Canonical checkpoint source changed")
 
 
 def verified_checkpoint_refs(receipt: LegacyCheckpointReceipt) -> Iterator[dict[str, Any]]:

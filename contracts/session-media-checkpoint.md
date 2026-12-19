@@ -44,8 +44,9 @@ The receipt verifies the exact primary file identity/content and canonical rows
 after file and directory durability barriers (POSIX fsync or Windows NTFS
 FlushFileBuffers, as specified below). It refuses pending append, backup recovery, symlink or
 parent traversal, changed source, ambiguous JSON and altered/forged receipts.
-Iterators must be exhausted: a late source check and full raw-byte SHA-256 check
-can refuse after yielding a ref, including changes to blank lines or non-ref rows.
+`iter_refs()` verifies identity, stamp, and full raw-byte SHA-256 (including
+blank lines and non-ref rows) before yielding any ref; iterators must still be
+exhausted so the late post-yield source-replacement check runs.
 The store exhausts verification, flushes each referenced record and flushes their
 shared directory once before binding acceptance or retiring any staging. A failed
 record-directory flush leaves staging available for a later acknowledgement.

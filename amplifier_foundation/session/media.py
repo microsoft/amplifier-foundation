@@ -746,7 +746,12 @@ class SessionMediaStore:
                 if copy_to is not None:
                     copy_to.write(chunk)
             after = os.fstat(fd)
-            fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+            stamp_field = (
+                "st_birthtime_ns"
+                if os.name == "nt" and hasattr(before, "st_birthtime_ns")
+                else "st_ctime_ns"
+            )
+            fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", stamp_field)
             if any(getattr(before, f) != getattr(after, f) for f in fields) or sha.hexdigest() != ref["sha256"]:
                 raise MediaRefusal("original media bytes changed")
 

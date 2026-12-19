@@ -76,15 +76,57 @@ def test_checkpoint_ref_scan_hashes_bytes_even_with_unchanged_stamp(monkeypatch,
     def primary(_):
         nonlocal opens
         opens += 1
-        with Stream(raw if opens == 1 else altered) as stream:
+        with Stream(altered) as stream:
             yield stream, []
 
     monkeypatch.setattr(checkpoint, "_primary", primary)
     monkeypatch.setattr(checkpoint, "_stamp", lambda _: stamp)
     monkeypatch.setattr(checkpoint, "os", SimpleNamespace(fstat=lambda _: None))
-    with pytest.raises(CheckpointRefused, match="content changed"):
-        list(receipt.iter_refs())
-    assert opens == 2  # First verify hashes the original; ref scan sees the edit.
+    refs = receipt.iter_refs()
+    try:
+        with pytest.raises(CheckpointRefused, match="content changed"):
+            next(refs)
+    finally:
+        refs.close()
+    assert opens == 1  # Single verified pass refuses before yielding any altered ref.
+
+
+@pytest.mark.parametrize("mutated,should_pass", [
+    ("st_ctime_ns", True),
+    ("st_birthtime_ns", False),
+    ("st_mtime_ns", False),
+    ("st_size", False),
+])
+def test_verify_file_tolerates_windows_changetime_and_refuses_other_changes(
+    monkeypatch, mutated, should_pass,
+):
+    from amplifier_foundation.session import media
+
+    payload = b"hello-media-bytes"
+    ref = {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    before = SimpleNamespace(
+        st_dev=1, st_ino=2, st_size=len(payload),
+        st_mtime_ns=10, st_ctime_ns=20, st_birthtime_ns=30,
+    )
+    after = SimpleNamespace(**vars(before))
+    setattr(after, mutated, getattr(after, mutated) + 1)
+    fake_os = SimpleNamespace(
+        name="nt",
+        O_RDONLY=0,
+        O_NOFOLLOW=0,
+        O_NONBLOCK=0,
+        open=lambda *args, **kwargs: 9,
+        fdopen=lambda fd, mode: io.BytesIO(payload),
+        fstat=lambda fd: after,
+    )
+    monkeypatch.setattr(media, "os", fake_os)
+    monkeypatch.setattr(media, "_private_file", lambda fd: before)
+    store = object.__new__(media.SessionMediaStore)
+    if should_pass:
+        store._verify_file(ref, 3, "asset.bin")
+    else:
+        with pytest.raises(MediaRefusal, match="original media bytes changed"):
+            store._verify_file(ref, 3, "asset.bin")
 
 
 @pytest.mark.parametrize("path", [
