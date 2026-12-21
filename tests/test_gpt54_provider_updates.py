@@ -20,11 +20,11 @@ REPO_ROOT = Path(__file__).parent.parent
 
 
 def test_openai_gpt_yaml_default_model():
-    """providers/openai-gpt.yaml must have default_model: gpt-5.4."""
+    """providers/openai-gpt.yaml must have default_model: gpt-6.2-sol."""
     path = REPO_ROOT / "providers" / "openai-gpt.yaml"
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     provider_config = data["providers"][0]["config"]
-    assert provider_config["default_model"] == "gpt-5.4"
+    assert provider_config["default_model"] == "gpt-6.2-sol"
 
 
 def test_openai_gpt_5_yaml_default_model():
@@ -36,11 +36,11 @@ def test_openai_gpt_5_yaml_default_model():
 
 
 def test_openai_gpt_codex_yaml_default_model():
-    """providers/openai-gpt-codex.yaml must have default_model: gpt-5.4."""
+    """providers/openai-gpt-codex.yaml must have default_model: gpt-6.2-sol."""
     path = REPO_ROOT / "providers" / "openai-gpt-codex.yaml"
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     provider_config = data["providers"][0]["config"]
-    assert provider_config["default_model"] == "gpt-5.4"
+    assert provider_config["default_model"] == "gpt-6.2-sol"
 
 
 # ---------------------------------------------------------------------------
