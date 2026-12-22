@@ -92,3 +92,52 @@ async def test_nonmatching_glob_preference_still_does_not_overwrite_without_coor
     assert updated["providers"][0]["config"]["default_model"] == "claude-sonnet-*"
     assert "reasoning_effort" not in updated["providers"][0]["config"]
     assert diagnostics and diagnostics[0].status == "catalog_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hint", "expected_instance", "expected_model"),
+    [
+        ("claude-opus-5-*", "anthropic-opus", "claude-opus-5-6"),
+        ("claude-opus-[5-9]*", "anthropic-opus", "claude-opus-5-6"),
+        ("*opus*", "anthropic-opus", "claude-opus-5-6"),
+        ("claude-s*", "anthropic-sonnet", "claude-sonnet-5-6"),
+    ],
+)
+@pytest.mark.parametrize("sonnet_first", [True, False])
+async def test_named_family_fragments_disambiguate_non_identical_glob_hints(
+    hint: str, expected_instance: str, expected_model: str, sonnet_first: bool
+):
+    """Non-identical globs (e.g. claude-opus-5-*, *opus*, claude-s*) pick the matching track in either order."""
+    sonnet = {**_load_provider_fragment("anthropic-sonnet.yaml"), "id": "anthropic-sonnet"}
+    opus = {**_load_provider_fragment("anthropic-opus.yaml"), "id": "anthropic-opus"}
+    mount_plan = {"providers": [sonnet, opus] if sonnet_first else [opus, sonnet]}
+
+    class _FakeModel:
+        def __init__(self, model_id: str) -> None:
+            self.id = model_id
+
+    class _FakeProvider:
+        def __init__(self, models: list[str]) -> None:
+            self._models = models
+
+        async def list_models(self):
+            return [_FakeModel(m) for m in self._models]
+
+    class _FakeCoordinator:
+        def get(self, name: str):
+            if name == "providers":
+                return {
+                    "anthropic-sonnet": _FakeProvider(["claude-sonnet-5-6", "claude-opus-5-6"]),
+                    "anthropic-opus": _FakeProvider(["claude-sonnet-5-6", "claude-opus-5-6"]),
+                }
+            return None
+
+    updated = await apply_provider_preferences_with_resolution(
+        mount_plan,
+        [ProviderPreference(provider="anthropic", model=hint)],
+        coordinator=_FakeCoordinator(),
+    )
+    by_id = {p["id"]: p for p in updated["providers"]}
+    assert by_id[expected_instance]["config"]["priority"] == 0
+    assert by_id[expected_instance]["config"]["default_model"] == expected_model

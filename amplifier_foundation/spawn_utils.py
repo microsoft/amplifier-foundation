@@ -851,7 +851,11 @@ def _model_hint_matches(model_name: str, model_hint: str) -> bool:
     """
     if is_glob_pattern(model_name):
         if is_glob_pattern(model_hint):
-            return model_name.lower() == model_hint.lower()
+            return (
+                model_name.lower() == model_hint.lower()
+                or model_matches_pattern(model_name, model_hint)
+                or model_matches_pattern(model_hint, model_name)
+            )
         return model_matches_pattern(model_hint, model_name)
     return model_matches_pattern(model_name, model_hint)
 
