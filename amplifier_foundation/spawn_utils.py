@@ -838,14 +838,25 @@ def _declared_models(provider: dict[str, Any]) -> list[str]:
 
 
 def _model_hint_matches(model_name: str, model_hint: str) -> bool:
-    """Does a concrete model name satisfy a preference's model hint?
+    """Does a declared model name or family pattern satisfy a preference's model hint?
 
     Uses the same case-insensitive glob convention
     :func:`resolve_model_pattern` already applies to a provider's live model
     list, so a hint that would resolve against the live catalog is the same
     hint that selects the instance here. Exact (non-glob) hints work too --
-    fnmatch treats a pattern with no wildcard as an equality test.
+    fnmatch treats a pattern with no wildcard as an equality test. When the
+    declared model itself is a family glob (e.g. ``claude-opus-*``), a concrete
+    hint in that family (``claude-opus-5-6``) or the identical family glob
+    matches it so multi-instance disambiguation selects the intended track.
     """
+    if is_glob_pattern(model_name):
+        if is_glob_pattern(model_hint):
+            return (
+                model_name.lower() == model_hint.lower()
+                or model_matches_pattern(model_name, model_hint)
+                or model_matches_pattern(model_hint, model_name)
+            )
+        return model_matches_pattern(model_hint, model_name)
     return model_matches_pattern(model_name, model_hint)
 
 
@@ -1253,6 +1264,20 @@ async def apply_provider_preferences_with_resolution(
                 fallback_default_model=default_model,
                 exact_provider=True,
             )
+            if (
+                result.resolved_model is None
+                and result.status == "catalog_unavailable"
+                and isinstance(default_model, str)
+                and is_glob_pattern(default_model)
+                and default_model.lower() == pref.model.lower()
+            ):
+                # Target already declares the exact requested family track and
+                # no live catalog is available yet; select that instance and
+                # apply preference config without pretending the wildcard
+                # resolved to a concrete ID.
+                return _apply_single_override(
+                    mount_plan, providers, target_idx, default_model, pref.config
+                )
         else:
             result = ModelResolutionResult(
                 resolved_model=pref.model,
