@@ -96,6 +96,86 @@ class TestFileSourceHandler:
             assert result.active_path == subdir.resolve()
             assert result.source_root == (base / "bundles").resolve()
 
+    @pytest.mark.asyncio
+    async def test_resolve_file_uri_with_spaces_percent_hash_and_unicode(self) -> None:
+        """Resolves Path.as_uri() + #subdirectory= with spaces, %, #, and Unicode."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = (
+                Path(tmpdir)
+                / "Library"
+                / "Application Support"
+                / "Amplifier Host"
+                / "100%20done"
+                / "part#1"
+                / "café"
+            )
+            behavior = root / "behaviors" / "unified-shell.yaml"
+            behavior.parent.mkdir(parents=True)
+            behavior.write_text("bundle:\n  name: unified-shell\n", encoding="utf-8")
+
+            uri = root.as_uri() + "#subdirectory=behaviors/unified-shell.yaml"
+            parsed = parse_uri(uri)
+            handler = FileSourceHandler(base_path=Path(tmpdir))
+            result = await handler.resolve(parsed, Path(tmpdir) / "cache")
+
+            assert result.active_path == behavior.resolve()
+            assert result.source_root == root.resolve()
+
+    @pytest.mark.asyncio
+    async def test_registry_loads_nested_bundle_and_relative_includes_under_spaced_path(
+        self,
+    ) -> None:
+        """End-to-end BundleRegistry load preserves source_root and relative includes."""
+        from amplifier_foundation.registry import BundleRegistry
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            root = (
+                base
+                / "Library"
+                / "Application Support"
+                / "Amplifier Host"
+                / "100%20done"
+                / "part#1"
+                / "café"
+            )
+            (root / "behaviors").mkdir(parents=True)
+            (root / "context").mkdir(parents=True)
+            (root / "bundle.yaml").write_text(
+                "bundle:\n  name: unified\n  version: 1.0.0\n", encoding="utf-8"
+            )
+            (root / "context" / "shell-skills.md").write_text(
+                "# Shell skills\n", encoding="utf-8"
+            )
+            (root / "behaviors" / "extra.yaml").write_text(
+                "bundle:\n"
+                "  name: unified-extra\n"
+                "context:\n"
+                "  include:\n"
+                "    - unified:context/shell-skills.md\n",
+                encoding="utf-8",
+            )
+            (root / "behaviors" / "unified-shell.yaml").write_text(
+                "bundle:\n"
+                "  name: unified-shell\n"
+                "  namespace_root: ..\n"
+                "includes:\n"
+                "  - bundle: unified:behaviors/extra.yaml\n",
+                encoding="utf-8",
+            )
+
+            registry = BundleRegistry(home=base / "registry", strict=True)
+            uri = root.as_uri() + "#subdirectory=behaviors/unified-shell.yaml"
+            loaded = await registry.load(uri)
+            loaded.resolve_pending_context()
+
+            assert loaded.name == "unified-shell"
+            assert loaded.source_base_paths["unified"].resolve() == root.resolve()
+            assert any(
+                Path(p).resolve() == (root / "context" / "shell-skills.md").resolve()
+                for p in loaded.context.values()
+            )
+
 
 class TestHttpSourceHandler:
     """Tests for HttpSourceHandler."""

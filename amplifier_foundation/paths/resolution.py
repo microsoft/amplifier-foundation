@@ -7,7 +7,7 @@ import platform
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 # Precompiled regex for parsing git+https:// URI paths.
 # Extracts path and optional ref (branch/tag) from patterns like /org/repo@feat/branch
@@ -257,7 +257,15 @@ def parse_uri(uri: str) -> ParsedURI:
 
     # Handle explicit file:// scheme
     if uri.startswith("file://"):
-        path, subpath = _extract_fragment_subpath(uri[7:])
+        raw_path, raw_subpath = _extract_fragment_subpath(uri[7:])
+        if raw_path.lower().startswith("localhost/"):
+            raw_path = raw_path[len("localhost") :]
+        # Decode percent-encoding once for explicit file:// URIs (e.g.
+        # Path.as_uri() encoding spaces as %20, literal % as %25, # as %23,
+        # and non-ASCII UTF-8 bytes) after fragment splitting. Bare local
+        # filesystem paths handled below are never percent-decoded.
+        path = unquote(raw_path)
+        subpath = unquote(raw_subpath)
         return ParsedURI(scheme="file", host="", path=path, ref="", subpath=subpath)
 
     # Handle absolute paths (POSIX)
@@ -373,6 +381,9 @@ def _parse_vcs_uri(uri: str, prefix: str) -> ParsedURI:
         if match:
             path = match.group("path")
             ref = match.group("ref") or "main"
+    elif prefix == "zip+" and parsed.scheme == "file":
+        path = unquote(path)
+        subpath = unquote(subpath)
 
     return ParsedURI(
         scheme=prefix + parsed.scheme,

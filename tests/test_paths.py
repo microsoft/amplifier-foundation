@@ -122,6 +122,61 @@ class TestParseUri:
         assert result.scheme == "file"
         assert result.path == "/home/user/bundle"
 
+    def test_file_uri_percent_decodes_once_after_fragment_split(self) -> None:
+        """Explicit file:// URIs unquote spaces, literal %, #, and Unicode once."""
+        result = parse_uri(
+            "file:///Users/alice/Library/Application%20Support/Amplifier%20Host/"
+            "100%2520done/part%231/caf%C3%A9"
+            "#subdirectory=behaviors/unified-shell.yaml"
+        )
+        assert result.scheme == "file"
+        assert (
+            result.path
+            == "/Users/alice/Library/Application Support/Amplifier Host/100%20done/part#1/café"
+        )
+        assert result.subpath == "behaviors/unified-shell.yaml"
+
+    def test_file_uri_localhost_and_windows_drive_with_spaces(self) -> None:
+        """file://localhost/... and RFC 8089 Windows drive URIs decode spaces."""
+        localhost = parse_uri(
+            "file://localhost/Users/alice/Application%20Support/Amplifier%20Host"
+            "#subdirectory=behaviors/unified-shell.yaml"
+        )
+        assert localhost.scheme == "file"
+        assert (
+            localhost.path == "/Users/alice/Application Support/Amplifier Host"
+        )
+        assert localhost.subpath == "behaviors/unified-shell.yaml"
+
+        windows = parse_uri(
+            "file:///C:/Users/Alice%20Smith/AppData/Local/Amplifier%20Host"
+            "#subdirectory=behaviors/unified-shell.yaml"
+        )
+        assert windows.scheme == "file"
+        assert windows.path == "/C:/Users/Alice Smith/AppData/Local/Amplifier Host"
+        assert strip_uri_drive_prefix(windows.path) == (
+            "C:/Users/Alice Smith/AppData/Local/Amplifier Host"
+        )
+        assert windows.subpath == "behaviors/unified-shell.yaml"
+
+    def test_bare_local_path_is_not_percent_decoded_or_fragment_split(self) -> None:
+        """Bare local filesystem paths keep literal %20 and # intact."""
+        raw = "/tmp/Application Support/100%20done/part#1/café"
+        result = parse_uri(raw)
+        assert result.scheme == "file"
+        assert result.path == raw
+        assert result.subpath == ""
+
+    def test_zip_file_uri_percent_decodes_spaces(self) -> None:
+        """zip+file:// URIs unquote percent-encoded local archive paths."""
+        result = parse_uri(
+            "zip+file:///Users/alice/Application%20Support/my%20bundle.zip"
+            "#subdirectory=sub%20dir/bundle"
+        )
+        assert result.scheme == "zip+file"
+        assert result.path == "/Users/alice/Application Support/my bundle.zip"
+        assert result.subpath == "sub dir/bundle"
+
     def test_https_uri(self) -> None:
         """Parses https:// URIs."""
         result = parse_uri("https://example.com/bundle.yaml")

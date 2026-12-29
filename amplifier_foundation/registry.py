@@ -1148,7 +1148,7 @@ class BundleRegistry:
 
                 resolved_path = self._find_resource_path(resource_path)
                 if resolved_path:
-                    return f"file://{resolved_path}"
+                    return resolved_path.as_uri()
 
                 logger.debug(
                     f"Namespace '{namespace}' found but path '{rel_path}' not found within it"
@@ -1290,7 +1290,9 @@ class BundleRegistry:
                     return name
         # For file:// URIs, get the filename
         if uri.startswith("file://"):
-            return uri.split("/")[-1].split("#")[0]
+            from urllib.parse import unquote
+
+            return unquote(uri.split("#", 1)[0].rstrip("/").split("/")[-1])
         # Fallback: last path component
         return uri.split("/")[-1].split("@")[0].split("#")[0]
 
