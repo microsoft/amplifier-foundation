@@ -2006,3 +2006,102 @@ def test_independent_registry_never_reads_saved_state(tmp_path, monkeypatch):
     monkeypatch.setattr(BundleRegistry, "_load_persisted_state", forbidden)
     monkeypatch.setattr(BundleRegistry, "_validate_cached_paths", forbidden)
     assert BundleRegistry(home=tmp_path, read_persisted=False).list_registered() == []
+
+
+def test_resolve_include_source_windows_unc_and_wsl_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BundleRegistry._resolve_include_source UNC as_uri() round-trips through parse_uri."""
+    from pathlib import PureWindowsPath
+
+    from amplifier_foundation.paths.resolution import parse_uri, strip_uri_drive_prefix
+
+    registry = BundleRegistry(home=tmp_path / "home", persist=False)
+    registry._registry["winshare"] = BundleState(
+        uri="file://server/share",
+        name="winshare",
+        local_path=str(tmp_path),
+    )
+
+    for raw_unc, expected_uri, expected_path in (
+        (
+            r"\\server\share\dir\x.yaml",
+            "file://server/share/dir/x.yaml",
+            "//server/share/dir/x.yaml",
+        ),
+        (
+            r"\\wsl.localhost\Ubuntu\home\alice\My Bundle\x.yaml",
+            "file://wsl.localhost/Ubuntu/home/alice/My%20Bundle/x.yaml",
+            "//wsl.localhost/Ubuntu/home/alice/My Bundle/x.yaml",
+        ),
+    ):
+        win_path = PureWindowsPath(raw_unc)
+        monkeypatch.setattr(registry, "_find_resource_path", lambda _p, wp=win_path: wp)
+
+        emitted = registry._resolve_include_source("winshare:dir/x.yaml")
+        assert emitted == expected_uri
+
+        parsed = parse_uri(emitted)
+        assert parsed.scheme == "file"
+        assert parsed.host == ""
+        assert parsed.path == expected_path
+        assert PureWindowsPath(strip_uri_drive_prefix(parsed.path)) == win_path
+
+
+@pytest.mark.asyncio
+async def test_bare_local_paths_with_literal_hash_not_split_in_registry(
+    tmp_path: Path,
+) -> None:
+    """Bare local paths containing literal '#' are never split on '#' in registry."""
+    dir_one = tmp_path / "part#1"
+    dir_two = tmp_path / "part#2"
+    (dir_one / "behaviors").mkdir(parents=True)
+    dir_two.mkdir(parents=True)
+
+    bundle_two = dir_two / "bundle.yaml"
+    bundle_two.write_text(
+        "bundle:\n  name: hash-two\n  version: 1.0.0\n",
+        encoding="utf-8",
+    )
+
+    bundle_one = dir_one / "bundle.yaml"
+    bundle_one.write_text(
+        "bundle:\n"
+        "  name: hash-one\n"
+        "  version: 1.0.0\n"
+        "includes:\n"
+        "  - hash-two\n",
+        encoding="utf-8",
+    )
+
+    nested = dir_one / "behaviors" / "sub.yaml"
+    nested.write_text(
+        "bundle:\n  name: hash-sub\n  version: 1.0.0\n",
+        encoding="utf-8",
+    )
+
+    registry = BundleRegistry(home=tmp_path / "registry", strict=True)
+    registry.register({"hash-two": str(bundle_two)})
+
+    # Sibling bare paths sharing prefix before '#' must not trigger false circularity
+    loaded = await registry.load(str(bundle_one))
+    assert loaded.name == "hash-one"
+
+    # Nested bundle loaded by bare path with '#' must not truncate root_uri at '#'
+    registry_nested = BundleRegistry(home=tmp_path / "registry-nested", strict=True)
+    loaded_sub = await registry_nested.load(str(nested))
+    assert loaded_sub.name == "hash-sub"
+    root_state = registry_nested._registry["hash-one"]
+    assert "part#1" in root_state.uri
+
+    # _extract_bundle_name preserves literal '#' on bare paths while still stripping URI fragments
+    assert registry._extract_bundle_name("/tmp/part#1/bundle.md") == "bundle.md"
+    assert registry._extract_bundle_name("/tmp/part#1") == "part#1"
+    assert (
+        registry._extract_bundle_name("file:///tmp/part%231/bundle.md#subdirectory=x")
+        == "bundle.md"
+    )
+    assert (
+        registry._extract_bundle_name("file:///tmp/part%231#subdirectory=x")
+        == "part#1"
+    )

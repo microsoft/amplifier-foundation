@@ -633,3 +633,63 @@ class TestModuleActivationErrorIsBundleError343:
                 await activator.activate_all(
                     [{"module": "bad-one", "source": "file:///bad-one"}]
                 )
+
+
+class TestBundleRootDeclaresModuleFileUris:
+    """Direct coverage for percent-decoded file:// paths and %00 refusal in activator."""
+
+    def test_percent_decoded_file_uri_with_spaces_matches_bundle_root(
+        self, tmp_path: Path
+    ) -> None:
+        """Percent-encoded file:// URIs (and #subdirectory=) resolve inside spaced roots."""
+        from amplifier_foundation.modules.activator import bundle_root_declares_module
+
+        root = tmp_path / "Application Support" / "Amplifier Host" / "part#1"
+        mod_dir = root / "modules" / "tool-demo"
+        mod_dir.mkdir(parents=True)
+
+        assert bundle_root_declares_module(root, [mod_dir.as_uri()]) is True
+        assert (
+            bundle_root_declares_module(
+                root, [root.as_uri() + "#subdirectory=modules/tool-demo"]
+            )
+            is True
+        )
+
+    def test_nul_byte_and_escaping_subpath_are_refused_cleanly(
+        self, tmp_path: Path
+    ) -> None:
+        """Decoded %00 NUL bytes and escaping #subdirectory= return False without crashing."""
+        from amplifier_foundation.modules.activator import bundle_root_declares_module
+
+        root = tmp_path / "bundle-root"
+        mod_dir = root / "modules" / "tool-demo"
+        mod_dir.mkdir(parents=True)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+
+        # %00 in path or subpath must be caught cleanly (no unhandled ValueError)
+        assert (
+            bundle_root_declares_module(
+                root,
+                [
+                    root.as_uri() + "/modules/bad%00tool",
+                    root.as_uri() + "#subdirectory=modules/bad%00tool",
+                ],
+            )
+            is False
+        )
+
+        # Escaping #subdirectory= from outside root must not spoof containment
+        assert (
+            bundle_root_declares_module(
+                root,
+                [
+                    outside.as_uri() + f"#subdirectory=../{root.name}/modules/tool-demo",
+                    outside.as_uri()
+                    + f"#subdirectory=%2e%2e/{root.name}/modules/tool-demo",
+                    outside.as_uri() + f"#subdirectory={mod_dir.as_posix()}",
+                ],
+            )
+            is False
+        )

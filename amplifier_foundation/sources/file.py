@@ -9,6 +9,8 @@ from amplifier_foundation.paths.resolution import (
     ParsedURI,
     ResolvedSource,
     describe_cross_platform_path_mismatch,
+    file_uri_to_local_path,
+    resolve_contained_subpath,
     strip_uri_drive_prefix,
 )
 
@@ -41,7 +43,7 @@ class FileSourceHandler:
         Raises:
             BundleNotFoundError: If file doesn't exist.
         """
-        path_str = parsed.path
+        path_str = file_uri_to_local_path(parsed)
 
         # GAP-007: catch an absolute path shaped for a *different* OS before
         # naive pathlib resolution silently mangles it into a nonsense local
@@ -61,18 +63,31 @@ class FileSourceHandler:
         # rather than the drive the user named.
         path_str = strip_uri_drive_prefix(path_str)
 
+        if "\x00" in path_str:
+            raise BundleNotFoundError(
+                f"Invalid file path (contains NUL byte): {path_str!r}"
+            )
+
         # Handle relative paths
         if path_str.startswith("./") or path_str.startswith("../"):
             resolved_path = self.base_path / path_str
         else:
             resolved_path = Path(path_str)
 
-        resolved_path = resolved_path.resolve()
+        try:
+            resolved_path = resolved_path.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise BundleNotFoundError(f"Invalid file path {path_str!r}: {exc}") from exc
 
-        # Apply subpath if specified (from #subdirectory= fragment)
+        # Apply subpath if specified (from #subdirectory= fragment), enforcing
+        # strict containment inside resolved_path so decoded traversal, absolute
+        # subpaths, NUL bytes, or symlinks cannot escape the source root.
         active_path = resolved_path
         if parsed.subpath:
-            active_path = resolved_path / parsed.subpath
+            try:
+                active_path = resolve_contained_subpath(resolved_path, parsed.subpath)
+            except ValueError as exc:
+                raise BundleNotFoundError(str(exc)) from exc
 
         if not active_path.exists():
             raise BundleNotFoundError(f"File not found: {active_path}")

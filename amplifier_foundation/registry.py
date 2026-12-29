@@ -44,6 +44,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _strip_uri_fragment(uri: str) -> str:
+    """Strip a ``#fragment`` only from explicit URIs (containing ``://``).
+
+    Bare local filesystem paths may legitimately contain literal ``#``
+    characters (e.g., ``/tmp/part#1/bundle.md``) and must not be split on ``#``.
+    """
+    if "://" in uri and "#" in uri:
+        return uri.split("#", 1)[0]
+    return uri
+
+
 # ANSI color codes for terminal output
 class _Colors:
     YELLOW = "\033[93m"
@@ -422,7 +433,7 @@ class BundleRegistry:
         else:
             uri = name_or_uri
 
-        base_uri = uri.split("#")[0] if "#" in uri else uri
+        base_uri = _strip_uri_fragment(uri)
         loading_chain = _loading_chain or frozenset()
 
         # A cache hit must not bypass a newly installed host admission policy.
@@ -438,7 +449,7 @@ class BundleRegistry:
 
         # 2. Check for TRUE circular dependency (same chain revisiting same URI)
         # Allow subdirectory self-references (e.g., foundation:behaviors/streaming-ui)
-        is_subdirectory = "#subdirectory=" in uri
+        is_subdirectory = "://" in uri and "#subdirectory=" in uri
         if not is_subdirectory and (uri in loading_chain or base_uri in loading_chain):
             raise BundleDependencyError(f"Circular dependency detected: {uri}")
 
@@ -523,7 +534,8 @@ class BundleRegistry:
                     # even when only accessed via nested bundle includes
                     if root_bundle.name not in self._registry:
                         # Construct root bundle URI by stripping #subdirectory= fragment
-                        root_uri = uri.split("#")[0] if "#" in uri else uri
+                        # (only for explicit URIs, never bare local paths with literal '#')
+                        root_uri = _strip_uri_fragment(uri)
                         self._registry[root_bundle.name] = BundleState(
                             uri=root_uri,
                             name=root_bundle.name,
@@ -1006,11 +1018,7 @@ class BundleRegistry:
                 if state and not state.local_path:
                     if _loading_chain:
                         namespace_uri = state.uri
-                        namespace_base = (
-                            namespace_uri.split("#")[0]
-                            if "#" in namespace_uri
-                            else namespace_uri
-                        )
+                        namespace_base = _strip_uri_fragment(namespace_uri)
                         if (
                             namespace_uri in _loading_chain
                             or namespace_base in _loading_chain
@@ -1293,8 +1301,10 @@ class BundleRegistry:
             from urllib.parse import unquote
 
             return unquote(uri.split("#", 1)[0].rstrip("/").split("/")[-1])
-        # Fallback: last path component
-        return uri.split("/")[-1].split("@")[0].split("#")[0]
+        # Fallback: last path component (only strip #fragment / @ref on explicit URIs)
+        if "://" in uri:
+            return uri.split("#", 1)[0].rstrip("/").split("/")[-1].split("@")[0]
+        return uri.rstrip("/\\").replace("\\", "/").split("/")[-1]
 
     # =========================================================================
     # Update Methods

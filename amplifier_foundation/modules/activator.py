@@ -29,8 +29,10 @@ from amplifier_foundation.modules.install_policy import (
     installation_allowed,
 )
 from amplifier_foundation.paths.resolution import (
+    file_uri_to_local_path,
     get_amplifier_home,
     parse_uri,
+    resolve_contained_subpath,
     strip_uri_drive_prefix,
 )
 from amplifier_foundation.sources.resolver import SimpleSourceResolver
@@ -195,12 +197,12 @@ def bundle_root_declares_module(
                 )
             continue
         if parsed.is_file:
-            raw = strip_uri_drive_prefix(parsed.path)
+            raw = strip_uri_drive_prefix(file_uri_to_local_path(parsed))
             try:
                 candidate = Path(raw).expanduser().resolve()
                 if parsed.subpath:
-                    candidate = (candidate / parsed.subpath).resolve()
-            except (OSError, RuntimeError):
+                    candidate = resolve_contained_subpath(candidate, parsed.subpath)
+            except (OSError, RuntimeError, ValueError):
                 continue
             if candidate == root or candidate.is_relative_to(root):
                 return True

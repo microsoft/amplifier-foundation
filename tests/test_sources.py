@@ -176,6 +176,47 @@ class TestFileSourceHandler:
                 for p in loaded.context.values()
             )
 
+    @pytest.mark.asyncio
+    async def test_rejects_subpath_traversal_absolute_symlink_and_nul_byte(
+        self, tmp_path: Path
+    ) -> None:
+        """Decoded #subdirectory= must stay strictly contained in source_root, and NUL bytes fail cleanly."""
+        root = tmp_path / "bundle-root"
+        (root / "behaviors").mkdir(parents=True)
+        outside = tmp_path / "outside.yaml"
+        outside.write_text("bundle:\n  name: outside\n", encoding="utf-8")
+
+        handler = FileSourceHandler(base_path=tmp_path)
+        cache_dir = tmp_path / "cache"
+
+        bad_cases: list[tuple[str, str]] = [
+            (root.as_uri() + "#subdirectory=../outside.yaml", "escapes source root"),
+            (root.as_uri() + "#subdirectory=%2e%2e/outside.yaml", "escapes source root"),
+            (
+                root.as_uri() + "#subdirectory=behaviors/%2e%2e/%2e%2e/outside.yaml",
+                "escapes source root",
+            ),
+            (root.as_uri() + f"#subdirectory={outside.as_posix()}", "must be relative"),
+            (root.as_uri() + "#subdirectory=%2fetc%2fpasswd", "must be relative"),
+            (root.as_uri() + "#subdirectory=behaviors/bad%00.yaml", "NUL byte"),
+            (root.as_uri() + "/bad%00path", "NUL byte"),
+        ]
+
+        symlink_escape = root / "escape.yaml"
+        try:
+            symlink_escape.symlink_to(outside)
+        except OSError:
+            pass
+        else:
+            bad_cases.append(
+                (root.as_uri() + "#subdirectory=escape.yaml", "escapes source root")
+            )
+
+        for bad_uri, expected_reason in bad_cases:
+            parsed = parse_uri(bad_uri)
+            with pytest.raises(BundleNotFoundError, match=expected_reason):
+                await handler.resolve(parsed, cache_dir)
+
 
 class TestHttpSourceHandler:
     """Tests for HttpSourceHandler."""
@@ -342,6 +383,107 @@ class TestZipSourceHandler:
 
             assert result1.active_path == result2.active_path
             assert result2.active_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_rejects_subpath_escape_on_fresh_extract_and_cache_hit(
+        self, tmp_path: Path
+    ) -> None:
+        """ZipSourceHandler enforces subpath containment on both fresh extract and cache hit."""
+        outside = tmp_path / "outside.yaml"
+        outside.write_text("bundle:\n  name: outside\n", encoding="utf-8")
+
+        zip_path = tmp_path / "bundles.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("foundation/bundle.yaml", "name: foundation")
+
+        handler = ZipSourceHandler()
+
+        # 1. Fresh extract path rejects traversal, %2e%2e, absolute subpath, and NUL byte
+        fresh_cases = (
+            ("../outside.yaml", "escapes source root"),
+            ("%2e%2e/outside.yaml", "escapes source root"),
+            (outside.as_posix(), "must be relative"),
+            ("%2fetc%2fpasswd", "must be relative"),
+            ("foundation/bad%00.yaml", "NUL byte"),
+        )
+        for idx, (bad_fragment, expected_reason) in enumerate(fresh_cases):
+            fresh_cache = tmp_path / f"fresh-{idx}"
+            fresh_cache.mkdir()
+            # Place a real decoy right beside extract_path so ../outside.yaml exists!
+            (fresh_cache / "outside.yaml").write_text("name: decoy\n", encoding="utf-8")
+            parsed = parse_uri(f"zip+{zip_path.as_uri()}#subdirectory={bad_fragment}")
+            with pytest.raises(BundleNotFoundError, match=expected_reason):
+                await handler.resolve(parsed, fresh_cache)
+
+        # 2. Populate cache legitimately, then verify cache-hit path also rejects escapes + symlinks
+        warm_cache = tmp_path / "warm-cache"
+        warm_cache.mkdir()
+        (warm_cache / "outside.yaml").write_text("name: decoy\n", encoding="utf-8")
+        good_parsed = parse_uri(f"zip+{zip_path.as_uri()}#subdirectory=foundation")
+        good_result = await handler.resolve(good_parsed, warm_cache)
+        assert good_result.active_path.exists()
+
+        cache_cases: list[tuple[str, str]] = [
+            ("../outside.yaml", "escapes source root"),
+            ("%2e%2e/outside.yaml", "escapes source root"),
+            (outside.as_posix(), "must be relative"),
+            ("%2fetc%2fpasswd", "must be relative"),
+            ("foundation/bad%00.yaml", "NUL byte"),
+        ]
+
+        # Plant a symlink escape inside the cached extraction root when supported
+        escape_link = good_result.source_root / "escape.yaml"
+        try:
+            escape_link.symlink_to(outside)
+        except OSError:
+            pass
+        else:
+            cache_cases.append(("escape.yaml", "escapes source root"))
+
+        # Delete the original zip so only the cache-hit path can run
+        zip_path.unlink()
+
+        for bad_fragment, expected_reason in cache_cases:
+            parsed = parse_uri(f"zip+{zip_path.as_uri()}#subdirectory={bad_fragment}")
+            with pytest.raises(BundleNotFoundError, match=expected_reason):
+                await handler.resolve(parsed, warm_cache)
+
+    @pytest.mark.asyncio
+    async def test_zip_file_preserves_unc_authority_and_rejects_nul_byte(
+        self, tmp_path: Path
+    ) -> None:
+        """zip+file:// preserves UNC authority (both parsed and manual host) and rejects %00."""
+        handler = ZipSourceHandler()
+        cache_dir = tmp_path / "cache"
+
+        # Parsed UNC URI
+        parsed_unc = parse_uri("zip+file://server/share/dir/missing.zip")
+        with pytest.raises(BundleNotFoundError) as exc_parsed:
+            await handler.resolve(parsed_unc, cache_dir)
+        assert "server" in str(exc_parsed.value)
+        assert "//server/share/dir/missing.zip" in str(exc_parsed.value) or (
+            r"\\server\share\dir\missing.zip" in str(exc_parsed.value)
+        )
+
+        # Manually constructed ParsedURI with non-localhost host
+        manual_unc = ParsedURI(
+            scheme="zip+file",
+            host="server",
+            path="/share/dir/missing.zip",
+            ref="",
+            subpath="",
+        )
+        with pytest.raises(BundleNotFoundError) as exc_manual:
+            await handler.resolve(manual_unc, cache_dir)
+        assert "server" in str(exc_manual.value)
+        assert "//server/share/dir/missing.zip" in str(exc_manual.value) or (
+            r"\\server\share\dir\missing.zip" in str(exc_manual.value)
+        )
+
+        # NUL byte in zip+file path fails cleanly with BundleNotFoundError
+        parsed_nul = parse_uri("zip+file:///tmp/bad%00archive.zip")
+        with pytest.raises(BundleNotFoundError):
+            await handler.resolve(parsed_nul, cache_dir)
 
 
 class TestGitSourceHandlerCloneIntegrity:
