@@ -1,6 +1,6 @@
 """Tests for path utilities."""
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from amplifier_foundation.paths.construction import (
     construct_agent_path,
@@ -121,6 +121,129 @@ class TestParseUri:
         result = parse_uri("file:///home/user/bundle")
         assert result.scheme == "file"
         assert result.path == "/home/user/bundle"
+
+    def test_file_uri_percent_decodes_once_after_fragment_split(self) -> None:
+        """Explicit file:// URIs unquote spaces, literal %, #, and Unicode once."""
+        result = parse_uri(
+            "file:///Users/alice/Library/Application%20Support/Amplifier%20Host/"
+            "100%2520done/part%231/caf%C3%A9"
+            "#subdirectory=behaviors/unified-shell.yaml"
+        )
+        assert result.scheme == "file"
+        assert (
+            result.path
+            == "/Users/alice/Library/Application Support/Amplifier Host/100%20done/part#1/café"
+        )
+        assert result.subpath == "behaviors/unified-shell.yaml"
+
+    def test_file_uri_localhost_and_windows_drive_with_spaces(self) -> None:
+        """file://localhost/... and RFC 8089 Windows drive URIs decode spaces."""
+        localhost = parse_uri(
+            "file://localhost/Users/alice/Application%20Support/Amplifier%20Host"
+            "#subdirectory=behaviors/unified-shell.yaml"
+        )
+        assert localhost.scheme == "file"
+        assert (
+            localhost.path == "/Users/alice/Application Support/Amplifier Host"
+        )
+        assert localhost.subpath == "behaviors/unified-shell.yaml"
+
+        windows = parse_uri(
+            "file:///C:/Users/Alice%20Smith/AppData/Local/Amplifier%20Host"
+            "#subdirectory=behaviors/unified-shell.yaml"
+        )
+        assert windows.scheme == "file"
+        assert windows.path == "/C:/Users/Alice Smith/AppData/Local/Amplifier Host"
+        assert strip_uri_drive_prefix(windows.path) == (
+            "C:/Users/Alice Smith/AppData/Local/Amplifier Host"
+        )
+        assert windows.subpath == "behaviors/unified-shell.yaml"
+
+    def test_bare_local_path_is_not_percent_decoded_or_fragment_split(self) -> None:
+        """Bare local filesystem paths keep literal %20 and # intact."""
+        raw = "/tmp/Application Support/100%20done/part#1/café"
+        result = parse_uri(raw)
+        assert result.scheme == "file"
+        assert result.path == raw
+        assert result.subpath == ""
+
+    def test_zip_file_uri_percent_decodes_spaces(self) -> None:
+        """zip+file:// URIs unquote percent-encoded local archive paths."""
+        result = parse_uri(
+            "zip+file:///Users/alice/Application%20Support/my%20bundle.zip"
+            "#subdirectory=sub%20dir/bundle"
+        )
+        assert result.scheme == "zip+file"
+        assert result.path == "/Users/alice/Application Support/my bundle.zip"
+        assert result.subpath == "sub dir/bundle"
+
+    def test_file_uri_windows_unc_and_wsl_round_trip(self) -> None:
+        """Windows UNC and WSL file:// URIs preserve //server/share authority."""
+        unc = PureWindowsPath(r"\\server\share\dir\x.yaml")
+        unc_parsed = parse_uri(unc.as_uri())
+        assert unc_parsed.scheme == "file"
+        assert unc_parsed.host == ""
+        assert unc_parsed.path == "//server/share/dir/x.yaml"
+        assert PureWindowsPath(strip_uri_drive_prefix(unc_parsed.path)) == unc
+
+        unc_special = PureWindowsPath(r"\\server\share\My Dir\100%20done\part#1\x.yaml")
+        unc_special_parsed = parse_uri(
+            unc_special.as_uri() + "#subdirectory=sub%20dir/b.yaml"
+        )
+        assert unc_special_parsed.path == "//server/share/My Dir/100%20done/part#1/x.yaml"
+        assert unc_special_parsed.subpath == "sub dir/b.yaml"
+        assert (
+            PureWindowsPath(strip_uri_drive_prefix(unc_special_parsed.path))
+            == unc_special
+        )
+
+        # wsl.localhost must NOT be stripped as localhost
+        wsl = PureWindowsPath(r"\\wsl.localhost\Ubuntu\home\alice\My Bundle\x.yaml")
+        wsl_parsed = parse_uri(wsl.as_uri())
+        assert wsl_parsed.scheme == "file"
+        assert wsl_parsed.path == "//wsl.localhost/Ubuntu/home/alice/My Bundle/x.yaml"
+        assert PureWindowsPath(strip_uri_drive_prefix(wsl_parsed.path)) == wsl
+
+        # Four-slash RFC 8089 UNC form matches two-slash authority form
+        four_slash = parse_uri("file:////server/share/My%20Dir/x.yaml")
+        assert four_slash.scheme == "file"
+        assert four_slash.path == "//server/share/My Dir/x.yaml"
+
+        # localhost authority with Windows drive
+        localhost_win = parse_uri("file://localhost/C:/Users/Alice%20Smith/x.yaml")
+        assert localhost_win.path == "/C:/Users/Alice Smith/x.yaml"
+        assert (
+            strip_uri_drive_prefix(localhost_win.path)
+            == "C:/Users/Alice Smith/x.yaml"
+        )
+
+        # Legacy 2-slash Windows drive convenience form stays a drive path, not UNC
+        legacy_win = parse_uri("file://C:/Users/Alice/x.yaml")
+        assert legacy_win.path == "C:/Users/Alice/x.yaml"
+
+    def test_zip_file_uri_preserves_unc_and_localhost_consistently(self) -> None:
+        """zip+file:// matches file:// for UNC, WSL, 4-slash, and localhost URIs."""
+        unc = PureWindowsPath(r"\\server\share\My Dir\bundle.zip")
+        parsed_unc = parse_uri("zip+" + unc.as_uri() + "#subdirectory=sub%20dir")
+        assert parsed_unc.scheme == "zip+file"
+        assert parsed_unc.host == ""
+        assert parsed_unc.path == "//server/share/My Dir/bundle.zip"
+        assert parsed_unc.subpath == "sub dir"
+        assert PureWindowsPath(strip_uri_drive_prefix(parsed_unc.path)) == unc
+
+        parsed_four_slash = parse_uri(
+            "zip+file:////server/share/My%20Dir/bundle.zip#subdirectory=sub%20dir"
+        )
+        assert parsed_four_slash.path == "//server/share/My Dir/bundle.zip"
+        assert parsed_four_slash.subpath == "sub dir"
+
+        wsl = PureWindowsPath(r"\\wsl.localhost\Ubuntu\home\alice\my bundle.zip")
+        parsed_wsl = parse_uri("zip+" + wsl.as_uri())
+        assert parsed_wsl.path == "//wsl.localhost/Ubuntu/home/alice/my bundle.zip"
+        assert PureWindowsPath(strip_uri_drive_prefix(parsed_wsl.path)) == wsl
+
+        parsed_localhost = parse_uri("zip+file://localhost/Users/alice/my%20bundle.zip")
+        assert parsed_localhost.path == "/Users/alice/my bundle.zip"
 
     def test_https_uri(self) -> None:
         """Parses https:// URIs."""

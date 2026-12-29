@@ -7,7 +7,7 @@ import platform
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 # Precompiled regex for parsing git+https:// URI paths.
 # Extracts path and optional ref (branch/tag) from patterns like /org/repo@feat/branch
@@ -79,6 +79,57 @@ def strip_uri_drive_prefix(path: str) -> str:
     if _RFC8089_DRIVE_PATH_PATTERN.match(path):
         return path[1:]
     return path
+
+
+def file_uri_to_local_path(parsed: ParsedURI) -> str:
+    """Reconstruct a local or UNC path string from a file-like ``ParsedURI``.
+
+    ``parse_uri()`` normalizes non-localhost authorities (Windows UNC / WSL
+    shares such as ``file://server/share/dir`` and
+    ``zip+file://server/share/archive.zip``) directly into ``parsed.path`` as
+    ``//server/share/...``. This helper additionally preserves a non-localhost
+    ``parsed.host`` when callers construct ``ParsedURI`` directly.
+    """
+    if parsed.host and parsed.host.lower() != "localhost":
+        return f"//{parsed.host}/{parsed.path.lstrip('/')}"
+    return parsed.path
+
+
+def resolve_contained_subpath(root: Path, subpath: str) -> Path:
+    """Resolve ``subpath`` inside ``root`` and reject escapes outside ``root``.
+
+    Rejects NUL bytes, absolute subpaths (POSIX or Windows), ``..`` traversal
+    (including percent-decoded ``%2e%2e``), and symlinks whose resolved target
+    escapes ``root``.
+
+    Args:
+        root: Container root directory (resolved before comparison).
+        subpath: Relative path within ``root`` (from ``#subdirectory=``).
+
+    Returns:
+        Resolved ``Path`` strictly contained within ``root.resolve()``.
+
+    Raises:
+        ValueError: If ``subpath`` is invalid or escapes ``root``.
+    """
+    if "\x00" in subpath:
+        raise ValueError(f"Subpath contains NUL byte: {subpath!r}")
+    if (
+        subpath.startswith(("/", "\\"))
+        or _is_windows_absolute_path(subpath)
+        or Path(subpath).is_absolute()
+    ):
+        raise ValueError(f"Subpath must be relative: {subpath!r}")
+
+    resolved_root = root.resolve()
+    try:
+        resolved_dest = (resolved_root / subpath).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"Invalid subpath {subpath!r}: {exc}") from exc
+
+    if not resolved_dest.is_relative_to(resolved_root):
+        raise ValueError(f"Subpath {subpath!r} escapes source root {resolved_root}")
+    return resolved_dest
 
 
 def describe_cross_platform_path_mismatch(path_str: str) -> str | None:
@@ -257,8 +308,7 @@ def parse_uri(uri: str) -> ParsedURI:
 
     # Handle explicit file:// scheme
     if uri.startswith("file://"):
-        path, subpath = _extract_fragment_subpath(uri[7:])
-        return ParsedURI(scheme="file", host="", path=path, ref="", subpath=subpath)
+        return _parse_file_uri(uri, scheme="file")
 
     # Handle absolute paths (POSIX)
     if uri.startswith("/"):
@@ -341,6 +391,45 @@ def _extract_fragment_subpath(uri_with_possible_fragment: str) -> tuple[str, str
     return uri_with_possible_fragment, ""
 
 
+def _parse_file_uri(uri: str, *, scheme: str = "file") -> ParsedURI:
+    """Parse an explicit ``file://`` URI into a ``ParsedURI``.
+
+    Handles:
+    - Empty authority: ``file:///path`` -> ``/path``, ``file:///C:/path`` -> ``/C:/path``
+    - Four-slash UNC: ``file:////server/share/path`` -> ``//server/share/path``
+    - Localhost authority (RFC 8089): ``file://localhost/path`` -> ``/path``
+    - Non-localhost authority (Windows UNC / WSL):
+      ``file://server/share/path`` -> ``//server/share/path``,
+      ``file://wsl.localhost/Ubuntu/...`` -> ``//wsl.localhost/Ubuntu/...``
+    - Legacy non-RFC forms: ``file://C:/path``, ``file://C:\\path``,
+      ``file://\\\\server\\share``, ``file://./rel``, ``file://../rel``
+
+    Percent-decodes ``path`` and ``subpath`` once after ``#`` fragment splitting.
+    """
+    raw_path, raw_subpath = _extract_fragment_subpath(uri[7:])
+    if raw_path.startswith("/"):
+        # file:///path, file:///C:/path, or file:////server/share/path
+        pass
+    elif raw_path.lower().startswith("localhost/"):
+        # RFC 8089 local host authority: strip "localhost", keep leading "/".
+        raw_path = raw_path[len("localhost") :]
+    elif _is_windows_absolute_path(raw_path) or raw_path.startswith(("./", "../")):
+        # Preserve legacy non-RFC file://C:/..., file://\\server\..., file://./...
+        pass
+    elif "/" in raw_path:
+        # RFC 8089 non-localhost authority (Windows UNC / WSL share):
+        # file://server/share/path -> //server/share/path
+        raw_path = f"//{raw_path}"
+
+    # Decode percent-encoding once for explicit file:// URIs (e.g.
+    # Path.as_uri() encoding spaces as %20, literal % as %25, # as %23,
+    # and non-ASCII UTF-8 bytes) after fragment splitting. Bare local
+    # filesystem paths handled elsewhere are never percent-decoded.
+    path = unquote(raw_path)
+    subpath = unquote(raw_subpath)
+    return ParsedURI(scheme=scheme, host="", path=path, ref="", subpath=subpath)
+
+
 def _parse_vcs_uri(uri: str, prefix: str) -> ParsedURI:
     """Parse a VCS URI (git+ or zip+ prefix).
 
@@ -353,6 +442,11 @@ def _parse_vcs_uri(uri: str, prefix: str) -> ParsedURI:
     """
     # Strip prefix for parsing
     uri_without_prefix = uri[len(prefix) :]
+
+    # zip+file:// follows the exact same authority, UNC, and percent-decoding
+    # rules as explicit file:// URIs.
+    if prefix == "zip+" and uri_without_prefix.startswith("file://"):
+        return _parse_file_uri(uri_without_prefix, scheme="zip+file")
 
     # Extract any fragment (#subdirectory=)
     subpath = ""

@@ -13,6 +13,8 @@ from amplifier_foundation.exceptions import BundleNotFoundError
 from amplifier_foundation.paths.resolution import ParsedURI
 from amplifier_foundation.paths.resolution import ResolvedSource
 from amplifier_foundation.paths.resolution import describe_cross_platform_path_mismatch
+from amplifier_foundation.paths.resolution import file_uri_to_local_path
+from amplifier_foundation.paths.resolution import resolve_contained_subpath
 from amplifier_foundation.paths.resolution import strip_uri_drive_prefix
 
 
@@ -44,6 +46,8 @@ class ZipSourceHandler:
         inner_scheme = parsed.scheme.replace("zip+", "")
 
         if inner_scheme == "file":
+            raw_zip_path = file_uri_to_local_path(parsed)
+
             # Same cross-OS hazard FileSourceHandler.resolve() guards against
             # (GAP-007): Path() silently accepts a foreign-OS absolute path and
             # coerces it into a nonsense local one, so a POSIX-authored
@@ -53,7 +57,7 @@ class ZipSourceHandler:
             # expected to exist on this machine. Fail loud with the real reason
             # instead. Checked before Path() so the message names the path the
             # user actually wrote.
-            mismatch = describe_cross_platform_path_mismatch(parsed.path)
+            mismatch = describe_cross_platform_path_mismatch(raw_zip_path)
             if mismatch:
                 raise BundleNotFoundError(mismatch)
 
@@ -62,7 +66,11 @@ class ZipSourceHandler:
             # filesystem root. Left in place, Path() reads it as rooted-but-
             # driveless and resolves it against whatever the *current* drive
             # happens to be rather than the drive the user named.
-            local_zip_path = strip_uri_drive_prefix(parsed.path)
+            local_zip_path = strip_uri_drive_prefix(raw_zip_path)
+            if "\x00" in local_zip_path:
+                raise BundleNotFoundError(
+                    f"Invalid zip file path (contains NUL byte): {local_zip_path!r}"
+                )
 
             # Local zip file
             zip_path = Path(local_zip_path)
@@ -75,19 +83,38 @@ class ZipSourceHandler:
         # Create cache key from URI
         cache_key = hashlib.sha256(source_uri.encode()).hexdigest()[:16]
         zip_name = Path(parsed.path).stem or "archive"
+        if "\x00" in zip_name:
+            raise BundleNotFoundError(
+                f"Invalid zip archive path (contains NUL byte): {parsed.path!r}"
+            )
         extract_path = cache_dir / f"{zip_name}-{cache_key}"
 
         # Check if already cached (before checking if source exists)
         if extract_path.exists():
-            result_path = extract_path
+            resolved_extract = extract_path.resolve()
+            result_path = resolved_extract
             if parsed.subpath:
-                result_path = extract_path / parsed.subpath
+                try:
+                    result_path = resolve_contained_subpath(
+                        resolved_extract, parsed.subpath
+                    )
+                except ValueError as exc:
+                    raise BundleNotFoundError(str(exc)) from exc
             if result_path.exists():
-                return ResolvedSource(active_path=result_path, source_root=extract_path)
+                return ResolvedSource(
+                    active_path=result_path, source_root=resolved_extract
+                )
 
         # Now check if source exists (for local files)
-        if inner_scheme == "file" and zip_path and not zip_path.exists():
-            raise BundleNotFoundError(f"Zip file not found: {zip_path}")
+        if inner_scheme == "file" and zip_path:
+            try:
+                zip_exists = zip_path.exists()
+            except (OSError, ValueError) as exc:
+                raise BundleNotFoundError(
+                    f"Invalid zip file path {zip_path}: {exc}"
+                ) from exc
+            if not zip_exists:
+                raise BundleNotFoundError(f"Zip file not found: {zip_path}")
 
         # Ensure cache directory exists
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -109,17 +136,23 @@ class ZipSourceHandler:
                 shutil.rmtree(extract_path)
             raise BundleNotFoundError(f"Failed to extract {source_uri}: {e}") from e
 
-        # Return path with subpath if specified
-        result_path = extract_path
+        # Return path with subpath if specified (strictly contained in extract_path)
+        resolved_extract = extract_path.resolve()
+        result_path = resolved_extract
         if parsed.subpath:
-            result_path = extract_path / parsed.subpath
+            try:
+                result_path = resolve_contained_subpath(
+                    resolved_extract, parsed.subpath
+                )
+            except ValueError as exc:
+                raise BundleNotFoundError(str(exc)) from exc
 
         if not result_path.exists():
             raise BundleNotFoundError(
                 f"Subpath not found after extraction: {parsed.subpath}"
             )
 
-        return ResolvedSource(active_path=result_path, source_root=extract_path)
+        return ResolvedSource(active_path=result_path, source_root=resolved_extract)
 
     def _extract_zip(self, zip_path: Path, extract_path: Path) -> None:
         """Extract a zip file to the target path.

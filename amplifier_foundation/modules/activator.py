@@ -28,7 +28,13 @@ from amplifier_foundation.modules.install_policy import (
     assert_installation_allowed,
     installation_allowed,
 )
-from amplifier_foundation.paths.resolution import get_amplifier_home, parse_uri
+from amplifier_foundation.paths.resolution import (
+    file_uri_to_local_path,
+    get_amplifier_home,
+    parse_uri,
+    resolve_contained_subpath,
+    strip_uri_drive_prefix,
+)
 from amplifier_foundation.sources.resolver import SimpleSourceResolver
 from amplifier_foundation.sources.policy import (
     admitted_source,
@@ -149,7 +155,7 @@ def bundle_root_declares_module(
         except (OSError, ValueError):
             pass
     for source in module_sources:
-        if not isinstance(source, str) or not source:
+        if not isinstance(source, str) or not source or "\x00" in source:
             continue
         try:
             parsed = parse_uri(source)
@@ -191,10 +197,14 @@ def bundle_root_declares_module(
                 )
             continue
         if parsed.is_file:
-            raw = source.removeprefix("file://")
+            raw = strip_uri_drive_prefix(file_uri_to_local_path(parsed))
+            if "\x00" in raw or "\x00" in parsed.path:
+                continue
             try:
                 candidate = Path(raw).expanduser().resolve()
-            except (OSError, RuntimeError):
+                if parsed.subpath:
+                    candidate = resolve_contained_subpath(candidate, parsed.subpath)
+            except (OSError, RuntimeError, ValueError):
                 continue
             if candidate == root or candidate.is_relative_to(root):
                 return True
