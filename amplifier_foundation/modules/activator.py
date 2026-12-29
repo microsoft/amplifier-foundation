@@ -155,7 +155,7 @@ def bundle_root_declares_module(
         except (OSError, ValueError):
             pass
     for source in module_sources:
-        if not isinstance(source, str) or not source:
+        if not isinstance(source, str) or not source or "\x00" in source:
             continue
         try:
             parsed = parse_uri(source)
@@ -198,6 +198,8 @@ def bundle_root_declares_module(
             continue
         if parsed.is_file:
             raw = strip_uri_drive_prefix(file_uri_to_local_path(parsed))
+            if "\x00" in raw or "\x00" in parsed.path:
+                continue
             try:
                 candidate = Path(raw).expanduser().resolve()
                 if parsed.subpath:
